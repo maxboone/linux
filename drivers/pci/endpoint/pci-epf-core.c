@@ -610,6 +610,111 @@ int pci_epf_align_inbound_addr(struct pci_epf *epf, enum pci_barno bar,
 }
 EXPORT_SYMBOL_GPL(pci_epf_align_inbound_addr);
 
+/**
+ * pci_epf_alloc_doorbells() - Allocate inbound doorbell IRQs for an EPF device
+ * @epf: the EPF device requesting doorbell allocation
+ * @num_db: number of doorbells to allocate
+ *
+ * Allocates @num_db local IRQs that the RC can trigger by writing to a mapped
+ * BAR offset.  The function enforces the architectural separation of concerns:
+ *
+ *   - The EPF core owns and manages the pci_epf_doorbell array (epf->db).
+ *   - The EPC driver is only handed primitive C arrays (msi_msg, virq) and
+ *     must never receive or touch a pci_epf or pci_epf_doorbell pointer.
+ *
+ * This means EPF drivers should query epc_features.doorbell_capable before
+ * calling this function, and handle -EOPNOTSUPP gracefully when the bound
+ * EPC does not expose a doorbell-capable interrupt source.
+ *
+ * Return: 0 on success, -EOPNOTSUPP if the EPC does not implement doorbell
+ * allocation, or another negative errno on failure.
+ */
+int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db)
+{
+	struct pci_epf_doorbell *db;
+	struct msi_msg *tmp_msgs;
+	int *tmp_virqs;
+	int ret, i;
+
+	if (!epf->epc->ops->alloc_doorbells)
+		return -EOPNOTSUPP;
+
+	/* EPF core owns this array; the EPC never sees it. */
+	db = kcalloc(num_db, sizeof(*db), GFP_KERNEL);
+	if (!db)
+		return -ENOMEM;
+
+	/*
+	 * Temporary primitive arrays passed down to the EPC.  The EPC fills
+	 * them with the MSI message data and Linux IRQ numbers for each
+	 * doorbell; the EPF core then copies the results into the db[] array
+	 * above and frees these temporaries.
+	 */
+	tmp_msgs = kcalloc(num_db, sizeof(*tmp_msgs), GFP_KERNEL);
+	if (!tmp_msgs) {
+		ret = -ENOMEM;
+		goto err_free_db;
+	}
+
+	tmp_virqs = kcalloc(num_db, sizeof(*tmp_virqs), GFP_KERNEL);
+	if (!tmp_virqs) {
+		ret = -ENOMEM;
+		goto err_free_msgs;
+	}
+
+	/* Hand off to the EPC; it sees only primitive types. */
+	ret = epf->epc->ops->alloc_doorbells(epf->epc, epf->func_no,
+					     epf->vfunc_no, num_db,
+					     tmp_msgs, tmp_virqs);
+	if (ret)
+		goto err_free_virqs;
+
+	/* Fold the EPC's responses back into the EPF-owned struct array. */
+	for (i = 0; i < num_db; i++) {
+		db[i].msg = tmp_msgs[i];
+		db[i].virq = tmp_virqs[i];
+	}
+
+	epf->db = db;
+	epf->num_db = num_db;
+
+err_free_virqs:
+	kfree(tmp_virqs);
+err_free_msgs:
+	kfree(tmp_msgs);
+err_free_db:
+	if (ret)
+		kfree(db);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pci_epf_alloc_doorbells);
+
+/**
+ * pci_epf_free_doorbells() - Release doorbells allocated for an EPF device
+ * @epf: the EPF device whose doorbells should be freed
+ *
+ * Releases the local IRQs previously allocated via pci_epf_alloc_doorbells()
+ * and frees the EPF-owned doorbell descriptor array.  Safe to call when no
+ * doorbells have been allocated (epf->db == NULL is a no-op).
+ *
+ * The caller is responsible for releasing any IRQ handlers (free_irq()) on
+ * the doorbell virqs before invoking this function.
+ */
+void pci_epf_free_doorbells(struct pci_epf *epf)
+{
+	if (!epf->db)
+		return;
+
+	if (epf->epc->ops->free_doorbells)
+		epf->epc->ops->free_doorbells(epf->epc, epf->func_no,
+					      epf->vfunc_no);
+
+	kfree(epf->db);
+	epf->db = NULL;
+	epf->num_db = 0;
+}
+EXPORT_SYMBOL_GPL(pci_epf_free_doorbells);
+
 static void pci_epf_dev_release(struct device *dev)
 {
 	struct pci_epf *epf = to_pci_epf(dev);

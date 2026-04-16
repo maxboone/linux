@@ -42,7 +42,6 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 
-#include <linux/pci-ep-msi.h>
 #include <linux/pci-epc.h>
 #include <linux/pci-epf.h>
 #include <linux/ntb.h>
@@ -331,7 +330,7 @@ static irqreturn_t epf_ntb_doorbell_handler(int irq, void *data)
 	int i;
 
 	for (i = 1; i < ntb->db_count; i++)
-		if (irq == ntb->epf->db_msg[i].virq) {
+		if (irq == ntb->epf->db[i].virq) {
 			atomic64_or(1 << (i - 1), &ntb->db);
 			ntb_db_event(&ntb->ntb, i);
 		}
@@ -529,29 +528,29 @@ static int epf_ntb_db_bar_init_msi_doorbell(struct epf_ntb *ntb,
 	int ret;
 	int i;
 
-	ret = pci_epf_alloc_doorbell(epf,  ntb->db_count);
+	ret = pci_epf_alloc_doorbells(epf, ntb->db_count);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < ntb->db_count; i++) {
-		ret = request_irq(epf->db_msg[i].virq, epf_ntb_doorbell_handler,
+		ret = request_irq(epf->db[i].virq, epf_ntb_doorbell_handler,
 				  0, "pci_epf_vntb_db", ntb);
 
 		if (ret) {
 			dev_err(&epf->dev,
 				"Failed to request doorbell IRQ: %d\n",
-				epf->db_msg[i].virq);
+				epf->db[i].virq);
 			goto err_free_irq;
 		}
 	}
 
-	msg = &epf->db_msg[0].msg;
+	msg = &epf->db[0].msg;
 
 	high = 0;
 	low = (u64)msg->address_hi << 32 | msg->address_lo;
 
 	for (i = 0; i < ntb->db_count; i++) {
-		struct msi_msg *msg = &epf->db_msg[i].msg;
+		struct msi_msg *msg = &epf->db[i].msg;
 		dma_addr_t addr = (u64)msg->address_hi << 32 | msg->address_lo;
 
 		low = min(low, addr);
@@ -574,7 +573,7 @@ static int epf_ntb_db_bar_init_msi_doorbell(struct epf_ntb *ntb,
 	}
 
 	for (i = 0; i < ntb->db_count; i++) {
-		struct msi_msg *msg = &epf->db_msg[i].msg;
+		struct msi_msg *msg = &epf->db[i].msg;
 		dma_addr_t addr;
 		size_t offset;
 
@@ -599,9 +598,9 @@ static int epf_ntb_db_bar_init_msi_doorbell(struct epf_ntb *ntb,
 
 err_free_irq:
 	for (i--; i >= 0; i--)
-		free_irq(epf->db_msg[i].virq, ntb);
+		free_irq(epf->db[i].virq, ntb);
 
-	pci_epf_free_doorbell(ntb->epf);
+	pci_epf_free_doorbells(ntb->epf);
 	return ret;
 }
 
@@ -667,11 +666,11 @@ static void epf_ntb_db_bar_clear(struct epf_ntb *ntb)
 		int i;
 
 		for (i = 0; i < ntb->db_count; i++)
-			free_irq(ntb->epf->db_msg[i].virq, ntb);
+			free_irq(ntb->epf->db[i].virq, ntb);
 	}
 
-	if (ntb->epf->db_msg)
-		pci_epf_free_doorbell(ntb->epf);
+	if (ntb->epf->db)
+		pci_epf_free_doorbells(ntb->epf);
 
 	barno = ntb->epf_ntb_bar[BAR_DB];
 	pci_epf_free_space(ntb->epf, ntb->epf_db, barno, 0);

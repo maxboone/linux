@@ -84,6 +84,11 @@ struct pci_epc_map {
  * @start: ops to start the PCI link
  * @stop: ops to stop the PCI link
  * @get_features: ops to get the features supported by the EPC
+ * @alloc_doorbells: ops to allocate local IRQs for use as inbound doorbells and
+ *	populate the caller-provided @msgs and @virqs arrays with the MSI
+ *	message (physical address + data) and Linux IRQ number for each one.
+ *	The EPC must not touch struct pci_epf or struct pci_epf_doorbell.
+ * @free_doorbells: ops to release IRQs previously allocated by @alloc_doorbells
  * @owner: the module owner containing the ops
  */
 struct pci_epc_ops {
@@ -115,6 +120,9 @@ struct pci_epc_ops {
 	void	(*stop)(struct pci_epc *epc);
 	const struct pci_epc_features* (*get_features)(struct pci_epc *epc,
 						       u8 func_no, u8 vfunc_no);
+	int	(*alloc_doorbells)(struct pci_epc *epc, u8 func_no, u8 vfunc_no,
+				   u16 num_db, struct msi_msg *msgs, int *virqs);
+	void	(*free_doorbells)(struct pci_epc *epc, u8 func_no, u8 vfunc_no);
 	struct module *owner;
 };
 
@@ -233,6 +241,10 @@ struct pci_epc_bar_desc {
  * @msi_capable: indicate if the endpoint function has MSI capability
  * @msix_capable: indicate if the endpoint function has MSI-X capability
  * @intx_capable: indicate if the endpoint can raise INTx interrupts
+ * @doorbell_capable: indicate if the EPC can allocate local IRQs for use as
+ *                    inbound doorbells (i.e. pci_epf_alloc_doorbells() will
+ *                    succeed).  EPF drivers should check this flag before
+ *                    attempting doorbell allocation.
  * @bar: array specifying the hardware description for each BAR
  * @align: alignment size required for BAR buffer allocation
  */
@@ -243,6 +255,7 @@ struct pci_epc_features {
 	unsigned int	msi_capable : 1;
 	unsigned int	msix_capable : 1;
 	unsigned int	intx_capable : 1;
+	unsigned int	doorbell_capable : 1;
 	struct	pci_epc_bar_desc bar[PCI_STD_NUM_BARS];
 	size_t	align;
 };

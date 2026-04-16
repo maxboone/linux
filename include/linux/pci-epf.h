@@ -153,11 +153,12 @@ struct pci_epf_bar {
 };
 
 /**
- * struct pci_epf_doorbell_msg - represents doorbell message
- * @msg: MSI message
- * @virq: IRQ number of this doorbell MSI message
+ * struct pci_epf_doorbell - represents a single doorbell
+ * @msg: MSI message containing the physical address and data the SoC IRQ
+ *       controller listens on
+ * @virq: Linux IRQ number for this doorbell
  */
-struct pci_epf_doorbell_msg {
+struct pci_epf_doorbell {
 	struct msi_msg msg;
 	int virq;
 };
@@ -189,7 +190,7 @@ struct pci_epf_doorbell_msg {
  * @vfunction_num_map: bitmap to manage virtual function number
  * @pci_vepf: list of virtual endpoint functions associated with this function
  * @event_ops: callbacks for capturing the EPC events
- * @db_msg: data for MSI from RC side
+ * @db: array of doorbell descriptors, allocated and owned by the EPF core
  * @num_db: number of doorbells
  */
 struct pci_epf {
@@ -221,7 +222,7 @@ struct pci_epf {
 	unsigned long		vfunction_num_map;
 	struct list_head	pci_vepf;
 	const struct pci_epc_event_ops *event_ops;
-	struct pci_epf_doorbell_msg *db_msg;
+	struct pci_epf_doorbell	*db;
 	u16 num_db;
 };
 
@@ -277,4 +278,6 @@ int pci_epf_bind(struct pci_epf *epf);
 void pci_epf_unbind(struct pci_epf *epf);
 int pci_epf_add_vepf(struct pci_epf *epf_pf, struct pci_epf *epf_vf);
 void pci_epf_remove_vepf(struct pci_epf *epf_pf, struct pci_epf *epf_vf);
+int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db);
+void pci_epf_free_doorbells(struct pci_epf *epf);
 #endif /* __LINUX_PCI_EPF_H */

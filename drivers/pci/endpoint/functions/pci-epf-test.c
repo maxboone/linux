@@ -18,7 +18,6 @@
 
 #include <linux/pci-epc.h>
 #include <linux/pci-epf.h>
-#include <linux/pci-ep-msi.h>
 #include <linux/pci_regs.h>
 
 #define IRQ_TYPE_INTX			0
@@ -715,10 +714,10 @@ static void pci_epf_test_doorbell_cleanup(struct pci_epf_test *epf_test)
 	struct pci_epf_test_reg *reg = epf_test->reg[epf_test->test_reg_bar];
 	struct pci_epf *epf = epf_test->epf;
 
-	free_irq(epf->db_msg[0].virq, epf_test);
+	free_irq(epf->db[0].virq, epf_test);
 	reg->doorbell_bar = cpu_to_le32(NO_BAR);
 
-	pci_epf_free_doorbell(epf);
+	pci_epf_free_doorbells(epf);
 }
 
 static void pci_epf_test_enable_doorbell(struct pci_epf_test *epf_test,
@@ -732,29 +731,29 @@ static void pci_epf_test_enable_doorbell(struct pci_epf_test *epf_test,
 	size_t offset;
 	int ret;
 
-	ret = pci_epf_alloc_doorbell(epf, 1);
+	ret = pci_epf_alloc_doorbells(epf, 1);
 	if (ret)
 		goto set_status_err;
 
-	msg = &epf->db_msg[0].msg;
+	msg = &epf->db[0].msg;
 	bar = pci_epc_get_next_free_bar(epf_test->epc_features, epf_test->test_reg_bar + 1);
 	if (bar < BAR_0)
 		goto err_doorbell_cleanup;
 
-	ret = request_threaded_irq(epf->db_msg[0].virq, NULL,
+	ret = request_threaded_irq(epf->db[0].virq, NULL,
 				   pci_epf_test_doorbell_handler, IRQF_ONESHOT,
 				   "pci-ep-test-doorbell", epf_test);
 	if (ret) {
 		dev_err(&epf->dev,
 			"Failed to request doorbell IRQ: %d\n",
-			epf->db_msg[0].virq);
+			epf->db[0].virq);
 		goto err_doorbell_cleanup;
 	}
 
 	reg->doorbell_data = cpu_to_le32(msg->data);
 	reg->doorbell_bar = cpu_to_le32(bar);
 
-	msg = &epf->db_msg[0].msg;
+	msg = &epf->db[0].msg;
 	ret = pci_epf_align_inbound_addr(epf, bar, ((u64)msg->address_hi << 32) | msg->address_lo,
 					 &epf_test->db_bar.phys_addr, &offset);
 

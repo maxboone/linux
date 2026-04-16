@@ -8,7 +8,9 @@
 
 #include <linux/align.h>
 #include <linux/bitfield.h>
+#include <linux/irqdomain.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
 #include <linux/platform_device.h>
 
 #include "pcie-designware.h"
@@ -811,10 +813,118 @@ dw_pcie_ep_get_features(struct pci_epc *epc, u8 func_no, u8 vfunc_no)
 {
 	struct dw_pcie_ep *ep = epc_get_drvdata(epc);
 
-	if (!ep->ops->get_features)
-		return NULL;
+	/*
+	 * Return the mutable copy populated during dw_pcie_ep_init_registers().
+	 * It merges the platform base features (ops->get_features) with any
+	 * capabilities the DWC layer detected at init time (e.g. doorbell).
+	 */
+	return &ep->epc_features;
+}
 
-	return ep->ops->get_features(ep);
+/**
+ * dw_pcie_ep_alloc_doorbells() - Allocate inbound MSI doorbells for the EP
+ * @epc:     EPC device the doorbell IRQs belong to
+ * @func_no: Physical function number (unused by the default implementation)
+ * @vfunc_no: Virtual function number (unused by the default implementation)
+ * @num_db:  Number of doorbell IRQs to allocate
+ * @msgs:    Caller-provided array of @num_db MSI messages to fill in; each
+ *           entry receives the physical address and data the RC must write to
+ *           trigger the corresponding doorbell interrupt on the EP side
+ * @virqs:   Caller-provided array of @num_db Linux IRQ numbers to fill in
+ *
+ * Default DWC doorbell implementation.  Obtains the platform MSI domain
+ * exposed by the GIC-ITS that is described by the "msi-map" DT property on
+ * the PCIe EP controller node, then allocates @num_db platform MSIs within
+ * that domain.  The resulting MSI messages are stable (immutable) physical
+ * GITS_TRANSLATOR addresses, which is a hard requirement for the doorbell
+ * protocol: the RC programs these addresses into its outbound ATU once, and
+ * every subsequent write to the corresponding BAR offset triggers the local
+ * IRQ without further EP-side involvement.
+ *
+ * Platform-specific DWC drivers may override this by providing
+ * dw_pcie_ep_ops.alloc_doorbells.
+ *
+ * Returns 0 on success, -EOPNOTSUPP if no suitable MSI domain is found,
+ * -EINVAL if the domain's addresses are not immutable, or a negative error
+ * code from platform_device_msi_init_and_alloc_irqs().
+ */
+static int dw_pcie_ep_alloc_doorbells(struct pci_epc *epc, u8 func_no,
+				      u8 vfunc_no, u16 num_db,
+				      struct msi_msg *msgs, int *virqs)
+{
+	struct dw_pcie_ep *ep = epc_get_drvdata(epc);
+	struct dw_pcie *pci = to_dw_pcie_from_ep(ep);
+	struct device *dev = pci->dev;
+	struct irq_domain *domain;
+	int ret, i;
+
+	/*
+	 * Resolve the platform MSI domain via the "msi-map" DT property on
+	 * the EP controller node.  DevID 0 is used because all doorbells share
+	 * a single GITS_TRANSLATOR address window on the SoC interrupt
+	 * controller.
+	 */
+	domain = of_msi_map_get_device_domain(dev, 0, DOMAIN_BUS_PLATFORM_MSI);
+	if (!domain)
+		return -EOPNOTSUPP;
+
+	/*
+	 * The MSI message (GITS_TRANSLATOR physical address) must be stable
+	 * across interrupt enable/disable cycles.  If the domain does not
+	 * guarantee this, the doorbell address programmed into the ATU would
+	 * become stale after a power transition.
+	 */
+	if (!irq_domain_is_msi_immutable(domain)) {
+		dev_err(dev, "MSI domain does not provide stable doorbell addresses\n");
+		return -EINVAL;
+	}
+
+	/* Associate the resolved domain with the device before allocation. */
+	dev_set_msi_domain(dev, domain);
+
+	/*
+	 * Allocate the requested number of platform MSIs.  A NULL write
+	 * callback is intentional: we retrieve the MSI messages after
+	 * allocation via get_cached_msi_msg(), which avoids the need to store
+	 * any per-doorbell context for the write path.
+	 */
+	ret = platform_device_msi_init_and_alloc_irqs(dev, num_db, NULL);
+	if (ret) {
+		dev_err(dev, "Failed to allocate %u platform MSIs for doorbells: %d\n",
+			num_db, ret);
+		return ret;
+	}
+
+	/*
+	 * Harvest the allocated MSI messages.  get_cached_msi_msg() reads the
+	 * message cached in the IRQ descriptor by the MSI domain during
+	 * allocation, so no additional write callback context is needed.
+	 */
+	for (i = 0; i < num_db; i++) {
+		virqs[i] = msi_get_virq(dev, i);
+		get_cached_msi_msg(virqs[i], &msgs[i]);
+	}
+
+	return 0;
+}
+
+/**
+ * dw_pcie_ep_free_doorbells() - Release inbound MSI doorbell IRQs
+ * @epc:     EPC device whose doorbells are being released
+ * @func_no: Physical function number (unused)
+ * @vfunc_no: Virtual function number (unused)
+ *
+ * Counterpart to dw_pcie_ep_alloc_doorbells().  Releases all platform MSIs
+ * that were allocated for doorbell use, freeing both the IRQ descriptors and
+ * the associated MSI domain resources.
+ */
+static void dw_pcie_ep_free_doorbells(struct pci_epc *epc, u8 func_no,
+				      u8 vfunc_no)
+{
+	struct dw_pcie_ep *ep = epc_get_drvdata(epc);
+	struct dw_pcie *pci = to_dw_pcie_from_ep(ep);
+
+	platform_device_msi_free_irqs_all(pci->dev);
 }
 
 static const struct pci_epc_ops epc_ops = {
@@ -832,6 +942,8 @@ static const struct pci_epc_ops epc_ops = {
 	.start			= dw_pcie_ep_start,
 	.stop			= dw_pcie_ep_stop,
 	.get_features		= dw_pcie_ep_get_features,
+	.alloc_doorbells	= dw_pcie_ep_alloc_doorbells,
+	.free_doorbells		= dw_pcie_ep_free_doorbells,
 };
 
 /**
@@ -1236,6 +1348,38 @@ int dw_pcie_ep_init_registers(struct dw_pcie_ep *ep)
 	dw_pcie_ep_init_non_sticky_registers(pci);
 
 	dwc_pcie_debugfs_init(pci, DW_PCIE_EP_TYPE);
+
+	/*
+	 * Build the mutable feature set that will be returned to EPF drivers
+	 * via get_features().  Start from the platform-provided base (if any)
+	 * and then layer in capabilities that the DWC layer can determine on
+	 * its own.
+	 */
+	if (ep->ops->get_features) {
+		const struct pci_epc_features *base = ep->ops->get_features(ep);
+
+		if (base)
+			ep->epc_features = *base;
+	}
+
+	/*
+	 * Doorbell capability: the DWC default implementation requires the
+	 * "msi-map" DT property on the PCIe EP controller node, which maps
+	 * the controller to a GIC-ITS entry and provides stable (immutable)
+	 * MSI physical addresses the RC can write to as doorbell triggers.
+	 *
+	 * Check for the property directly here — a full domain lookup is
+	 * deferred to alloc time — so that EPF drivers can gate their doorbell
+	 * usage on epc_features.doorbell_capable without having to attempt an
+	 * allocation and handle -EOPNOTSUPP.
+	 *
+	 * A platform-specific alloc_doorbells override implies the platform
+	 * manages its own interrupt source and is always considered capable.
+	 */
+	if (dev->of_node &&
+		   of_property_read_bool(dev->of_node, "msi-map")) {
+		ep->epc_features.doorbell_capable = true;
+	}
 
 	return 0;
 
