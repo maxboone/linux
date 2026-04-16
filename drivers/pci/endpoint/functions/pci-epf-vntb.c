@@ -522,11 +522,10 @@ static int epf_ntb_db_bar_init_msi_doorbell(struct epf_ntb *ntb,
 					    enum pci_barno barno)
 {
 	struct pci_epf *epf = ntb->epf;
-	dma_addr_t low, high;
-	struct msi_msg *msg;
+	dma_addr_t base_addr;
+	u32 max_offset;
 	size_t sz;
-	int ret;
-	int i;
+	int ret, i;
 
 	ret = pci_epf_alloc_doorbells(epf, ntb->db_count);
 	if (ret)
@@ -544,22 +543,24 @@ static int epf_ntb_db_bar_init_msi_doorbell(struct epf_ntb *ntb,
 		}
 	}
 
-	msg = &epf->db[0].msg;
-
-	high = 0;
-	low = (u64)msg->address_hi << 32 | msg->address_lo;
-
+	/*
+	 * Derive the BAR base (lowest MSI address) and size from the offsets
+	 * computed by pci_epf_alloc_doorbells().  The entry with offset 0
+	 * carries the base address in its MSI message.
+	 */
+	base_addr = 0;
+	max_offset = 0;
 	for (i = 0; i < ntb->db_count; i++) {
-		struct msi_msg *msg = &epf->db[i].msg;
-		dma_addr_t addr = (u64)msg->address_hi << 32 | msg->address_lo;
-
-		low = min(low, addr);
-		high = max(high, addr);
+		if (epf->db[i].offset == 0)
+			base_addr = ((u64)epf->db[i].msg.address_hi << 32) |
+				    epf->db[i].msg.address_lo;
+		if (epf->db[i].offset > max_offset)
+			max_offset = epf->db[i].offset;
 	}
+	sz = max_offset + sizeof(u32);
 
-	sz = high - low + sizeof(u32);
-
-	ret = pci_epf_assign_bar_space(epf, sz, barno, epc_features, 0, low);
+	ret = pci_epf_assign_bar_space(epf, sz, barno, epc_features, 0,
+				       base_addr);
 	if (ret) {
 		dev_err(&epf->dev, "Failed to assign Doorbell BAR space\n");
 		goto err_free_irq;
@@ -573,25 +574,11 @@ static int epf_ntb_db_bar_init_msi_doorbell(struct epf_ntb *ntb,
 	}
 
 	for (i = 0; i < ntb->db_count; i++) {
-		struct msi_msg *msg = &epf->db[i].msg;
-		dma_addr_t addr;
-		size_t offset;
-
-		ret = pci_epf_align_inbound_addr(epf, db_bar->barno,
-				((u64)msg->address_hi << 32) | msg->address_lo,
-				&addr, &offset);
-
-		if (ret) {
-			ntb->msi_doorbell = false;
-			goto err_free_irq;
-		}
-
-		ntb->reg->db_data[i] = msg->data;
-		ntb->reg->db_offset[i] = offset;
+		ntb->reg->db_data[i]   = epf->db[i].data;
+		ntb->reg->db_offset[i] = epf->db[i].offset;
 	}
 
 	ntb->reg->db_entry_size = 0;
-
 	ntb->msi_doorbell = true;
 
 	return 0;

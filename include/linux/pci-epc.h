@@ -89,6 +89,11 @@ struct pci_epc_map {
  *	message (physical address + data) and Linux IRQ number for each one.
  *	The EPC must not touch struct pci_epf or struct pci_epf_doorbell.
  * @free_doorbells: ops to release IRQs previously allocated by @alloc_doorbells
+ * @map_doorbells: ops for Fixed Mode doorbell mapping.  Program the controller
+ *	hardware (e.g. iATU inbound windows) so that a write by the RC to BAR
+ *	@barno at byte offset @req_offsets[i] triggers the doorbell whose MSI
+ *	message is @msgs[i].  Only present when the EPC advertises
+ *	pci_epc_features.msi_doorbell_is_fixed.
  * @owner: the module owner containing the ops
  */
 struct pci_epc_ops {
@@ -123,6 +128,9 @@ struct pci_epc_ops {
 	int	(*alloc_doorbells)(struct pci_epc *epc, u8 func_no, u8 vfunc_no,
 				   u16 num_db, struct msi_msg *msgs, int *virqs);
 	void	(*free_doorbells)(struct pci_epc *epc, u8 func_no, u8 vfunc_no);
+	int	(*map_doorbells)(struct pci_epc *epc, u8 func_no, u8 vfunc_no,
+				 enum pci_barno barno, u16 num_db,
+				 u64 *req_offsets, struct msi_msg *msgs);
 	struct module *owner;
 };
 
@@ -245,6 +253,11 @@ struct pci_epc_bar_desc {
  *                    inbound doorbells (i.e. pci_epf_alloc_doorbells() will
  *                    succeed).  EPF drivers should check this flag before
  *                    attempting doorbell allocation.
+ * @msi_doorbell_is_fixed: indicate if the EPC supports Fixed Mode doorbell
+ *                         mapping via pci_epf_map_doorbells(), allowing the RC
+ *                         to use predictable BAR offsets.  When false (Variable
+ *                         Mode) the RC writes to the native MSI addresses
+ *                         populated in epf->db[i] by pci_epf_alloc_doorbells().
  * @bar: array specifying the hardware description for each BAR
  * @align: alignment size required for BAR buffer allocation
  */
@@ -256,6 +269,7 @@ struct pci_epc_features {
 	unsigned int	msix_capable : 1;
 	unsigned int	intx_capable : 1;
 	unsigned int	doorbell_capable : 1;
+	unsigned int	msi_doorbell_is_fixed : 1;
 	struct	pci_epc_bar_desc bar[PCI_STD_NUM_BARS];
 	size_t	align;
 };

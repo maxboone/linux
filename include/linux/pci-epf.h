@@ -157,10 +157,17 @@ struct pci_epf_bar {
  * @msg: MSI message containing the physical address and data the SoC IRQ
  *       controller listens on
  * @virq: Linux IRQ number for this doorbell
+ * @offset: BAR-relative byte offset the RC must write to in order to trigger
+ *          this doorbell; populated by pci_epf_alloc_doorbells() and may be
+ *          overridden by pci_epf_map_doorbells() for Fixed Mode controllers
+ * @data: the 32-bit value the RC must write at @offset to trigger the doorbell;
+ *        populated by pci_epf_alloc_doorbells()
  */
 struct pci_epf_doorbell {
 	struct msi_msg msg;
 	int virq;
+	u32 offset;
+	u32 data;
 };
 
 /**
@@ -280,4 +287,6 @@ int pci_epf_add_vepf(struct pci_epf *epf_pf, struct pci_epf *epf_vf);
 void pci_epf_remove_vepf(struct pci_epf *epf_pf, struct pci_epf *epf_vf);
 int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db);
 void pci_epf_free_doorbells(struct pci_epf *epf);
+int pci_epf_map_doorbells(struct pci_epf *epf, enum pci_barno barno,
+			  u64 base, u32 stride);
 #endif /* __LINUX_PCI_EPF_H */

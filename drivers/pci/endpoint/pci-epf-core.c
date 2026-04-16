@@ -622,9 +622,17 @@ EXPORT_SYMBOL_GPL(pci_epf_align_inbound_addr);
  *   - The EPC driver is only handed primitive C arrays (msi_msg, virq) and
  *     must never receive or touch a pci_epf or pci_epf_doorbell pointer.
  *
- * This means EPF drivers should query epc_features.doorbell_capable before
- * calling this function, and handle -EOPNOTSUPP gracefully when the bound
- * EPC does not expose a doorbell-capable interrupt source.
+ * On success, epf->db[i] is fully populated for every i in [0, num_db):
+ *   - .msg   — MSI message (physical address + data) the SoC IRQ controller
+ *              listens on; used when programming Fixed Mode hardware mapping
+ *   - .virq  — Linux IRQ number to pass to request_irq()
+ *   - .offset — BAR-relative byte offset the RC writes to trigger doorbell i;
+ *               computed as (addr_i - min(addr)) so one entry is always 0
+ *   - .data  — 32-bit value the RC must write at .offset
+ *
+ * EPF drivers should query epc_features.doorbell_capable before calling this
+ * function and handle -EOPNOTSUPP gracefully when the bound EPC does not
+ * expose a suitable interrupt source.
  *
  * Return: 0 on success, -EOPNOTSUPP if the EPC does not implement doorbell
  * allocation, or another negative errno on failure.
@@ -634,6 +642,7 @@ int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db)
 	struct pci_epf_doorbell *db;
 	struct msi_msg *tmp_msgs;
 	int *tmp_virqs;
+	u64 min_addr, addr;
 	int ret, i;
 
 	if (!epf->epc->ops->alloc_doorbells)
@@ -671,11 +680,33 @@ int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db)
 
 	/* Fold the EPC's responses back into the EPF-owned struct array. */
 	for (i = 0; i < num_db; i++) {
-		db[i].msg = tmp_msgs[i];
+		db[i].msg  = tmp_msgs[i];
 		db[i].virq = tmp_virqs[i];
 	}
 
-	epf->db = db;
+	/*
+	 * Compute the BAR-relative offset and data for each doorbell
+	 * immediately — these are fully determined by the MSI messages the EPC
+	 * just returned, so there is no reason to defer this to a separate
+	 * "get layout" call.
+	 *
+	 * offset[i] = addr_i - min(addr): the entry at the lowest physical MSI
+	 * address lands at offset 0; all others are relative to it.  The data
+	 * value is taken directly from the MSI message.
+	 */
+	min_addr = ((u64)db[0].msg.address_hi << 32) | db[0].msg.address_lo;
+	for (i = 1; i < num_db; i++) {
+		addr = ((u64)db[i].msg.address_hi << 32) | db[i].msg.address_lo;
+		if (addr < min_addr)
+			min_addr = addr;
+	}
+	for (i = 0; i < num_db; i++) {
+		addr = ((u64)db[i].msg.address_hi << 32) | db[i].msg.address_lo;
+		db[i].offset = addr - min_addr;
+		db[i].data   = db[i].msg.data;
+	}
+
+	epf->db     = db;
 	epf->num_db = num_db;
 
 err_free_virqs:
@@ -714,6 +745,96 @@ void pci_epf_free_doorbells(struct pci_epf *epf)
 	epf->num_db = 0;
 }
 EXPORT_SYMBOL_GPL(pci_epf_free_doorbells);
+
+/**
+ * pci_epf_map_doorbells() - Program Fixed Mode doorbell BAR mapping
+ * @epf: the EPF device whose doorbells have been allocated
+ * @barno: the BAR the RC writes to in order to trigger doorbells
+ * @base: byte offset within @barno at which the first doorbell slot is placed
+ * @stride: byte distance between consecutive doorbell slots
+ *
+ * Programs the EPC hardware (e.g. iATU inbound windows) to translate writes
+ * by the RC to BAR @barno at offset (@base + i * @stride) into the MSI
+ * transaction that triggers local doorbell i.
+ *
+ * This is the Fixed Mode path: because the RC programs its outbound ATU once
+ * during initialization the doorbell slot addresses are completely predictable
+ * regardless of the underlying MSI topology.  After a successful call
+ * epf->db[i].offset is updated to @base + i * @stride so that EPF drivers can
+ * advertise the canonical layout to the RC without further arithmetic.
+ * epf->db[i].data is left unchanged (it remains the MSI data value from
+ * allocation, which the hardware writes on behalf of the RC).
+ *
+ * The EPC must advertise Fixed Mode support via
+ * pci_epc_features.msi_doorbell_is_fixed.  EPF drivers should check this flag
+ * and fall back to the native Variable Mode offsets (already populated by
+ * pci_epf_alloc_doorbells()) when it is false.
+ *
+ * Must be called after pci_epf_alloc_doorbells().
+ *
+ * Return: 0 on success, -EOPNOTSUPP if the EPC does not support Fixed Mode,
+ * or another negative errno on failure.
+ */
+int pci_epf_map_doorbells(struct pci_epf *epf, enum pci_barno barno,
+			  u64 base, u32 stride)
+{
+	const struct pci_epc_features *features;
+	struct msi_msg *tmp_msgs;
+	u64 *tmp_offsets;
+	int ret, i;
+
+	if (!epf->db || !epf->num_db)
+		return -EINVAL;
+
+	/* Fixed Mode requires explicit EPC support. */
+	features = pci_epc_get_features(epf->epc, epf->func_no, epf->vfunc_no);
+	if (!features || !features->msi_doorbell_is_fixed)
+		return -EOPNOTSUPP;
+
+	if (!epf->epc->ops->map_doorbells)
+		return -EOPNOTSUPP;
+
+	/*
+	 * Build temporary primitive arrays: the desired fixed BAR offsets and
+	 * the MSI messages the EPC must translate those writes into.  The EPC
+	 * never sees struct pci_epf_doorbell.
+	 */
+	tmp_offsets = kcalloc(epf->num_db, sizeof(*tmp_offsets), GFP_KERNEL);
+	if (!tmp_offsets)
+		return -ENOMEM;
+
+	tmp_msgs = kcalloc(epf->num_db, sizeof(*tmp_msgs), GFP_KERNEL);
+	if (!tmp_msgs) {
+		ret = -ENOMEM;
+		goto err_free_offsets;
+	}
+
+	for (i = 0; i < epf->num_db; i++) {
+		tmp_offsets[i] = base + (u64)i * stride;
+		tmp_msgs[i]    = epf->db[i].msg;
+	}
+
+	ret = epf->epc->ops->map_doorbells(epf->epc, epf->func_no,
+					   epf->vfunc_no, barno,
+					   epf->num_db,
+					   tmp_offsets, tmp_msgs);
+	if (ret)
+		goto err_free_msgs;
+
+	/*
+	 * Update the offsets to the fixed values so EPF drivers read the
+	 * canonical layout from epf->db[i].offset regardless of mode.
+	 */
+	for (i = 0; i < epf->num_db; i++)
+		epf->db[i].offset = (u32)tmp_offsets[i];
+
+err_free_msgs:
+	kfree(tmp_msgs);
+err_free_offsets:
+	kfree(tmp_offsets);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pci_epf_map_doorbells);
 
 static void pci_epf_dev_release(struct device *dev)
 {
