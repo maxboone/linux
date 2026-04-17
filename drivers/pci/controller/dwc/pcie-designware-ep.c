@@ -1370,7 +1370,7 @@ int dw_pcie_ep_init_registers(struct dw_pcie_ep *ep)
 	 *
 	 * Check for the property directly here — a full domain lookup is
 	 * deferred to alloc time — so that EPF drivers can gate their doorbell
-	 * usage on epc_features.doorbell_capable without having to attempt an
+	 * usage on epc_features.doorbell_caps without having to attempt an
 	 * allocation and handle -EOPNOTSUPP.
 	 *
 	 * A platform-specific alloc_doorbells override implies the platform
@@ -1378,7 +1378,7 @@ int dw_pcie_ep_init_registers(struct dw_pcie_ep *ep)
 	 */
 	if (dev->of_node &&
 		   of_property_read_bool(dev->of_node, "msi-map")) {
-		ep->epc_features.doorbell_capable = true;
+		ep->epc_features.doorbell_caps |= PCI_EPC_DB_CAP_VARIABLE;
 	}
 
 	return 0;

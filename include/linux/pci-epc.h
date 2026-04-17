@@ -93,7 +93,7 @@ struct pci_epc_map {
  *	hardware (e.g. iATU inbound windows) so that a write by the RC to BAR
  *	@barno at byte offset @req_offsets[i] triggers the doorbell whose MSI
  *	message is @msgs[i].  Only present when the EPC advertises
- *	pci_epc_features.msi_doorbell_is_fixed.
+ *	PCI_EPC_DB_CAP_FIXED in pci_epc_features.doorbell_caps.
  * @owner: the module owner containing the ops
  */
 struct pci_epc_ops {
@@ -237,7 +237,21 @@ struct pci_epc_bar_desc {
 };
 
 /**
- * struct pci_epc_features - features supported by a EPC device per function
+ * Doorbell capability flags for pci_epc_features.doorbell_caps
+ *
+ * @PCI_EPC_DB_CAP_POLL: Software polling — always available.  The EPF core
+ *     allocates BAR memory slots and polls them periodically.
+ * @PCI_EPC_DB_CAP_VARIABLE: Hardware MSI doorbells with topology-determined
+ *     offsets.  Requires platform MSI support (e.g. GIC-ITS via msi-map).
+ * @PCI_EPC_DB_CAP_FIXED: Hardware MSI doorbells with fixed BAR offsets.
+ *     Requires @PCI_EPC_DB_CAP_VARIABLE plus controller support for mapping
+ *     fixed offsets to MSI transactions (e.g. iATU inbound windows).
+ */
+#define PCI_EPC_DB_CAP_POLL	BIT(0)
+#define PCI_EPC_DB_CAP_VARIABLE	BIT(1)
+#define PCI_EPC_DB_CAP_FIXED	BIT(2)
+
+/**
  * @linkup_notifier: indicate if the EPC device can notify EPF driver on link up
  * @dynamic_inbound_mapping: indicate if the EPC device supports updating
  *                           inbound mappings for an already configured BAR
@@ -249,15 +263,14 @@ struct pci_epc_bar_desc {
  * @msi_capable: indicate if the endpoint function has MSI capability
  * @msix_capable: indicate if the endpoint function has MSI-X capability
  * @intx_capable: indicate if the endpoint can raise INTx interrupts
- * @doorbell_capable: indicate if the EPC can allocate local IRQs for use as
- *                    inbound doorbells (i.e. pci_epf_alloc_doorbells() will
- *                    succeed).  EPF drivers should check this flag before
- *                    attempting doorbell allocation.
- * @msi_doorbell_is_fixed: indicate if the EPC supports Fixed Mode doorbell
- *                         mapping via pci_epf_map_doorbells(), allowing the RC
- *                         to use predictable BAR offsets.  When false (Variable
- *                         Mode) the RC writes to the native MSI addresses
- *                         populated in epf->db[i] by pci_epf_alloc_doorbells().
+ * @doorbell_caps: bitmask of PCI_EPC_DB_CAP_* flags indicating which doorbell
+ *                 modes the EPC supports.  PCI_EPC_DB_CAP_POLL is always set
+ *                 (software polling is universally available).  EPC drivers set
+ *                 PCI_EPC_DB_CAP_VARIABLE when hardware MSI doorbells are
+ *                 available (e.g. GIC-ITS via msi-map), and additionally
+ *                 PCI_EPC_DB_CAP_FIXED when the controller can map fixed BAR
+ *                 offsets to MSI transactions (e.g. via iATU inbound windows).
+ *                 FIXED implies VARIABLE.
  * @bar: array specifying the hardware description for each BAR
  * @align: alignment size required for BAR buffer allocation
  */
@@ -268,8 +281,7 @@ struct pci_epc_features {
 	unsigned int	msi_capable : 1;
 	unsigned int	msix_capable : 1;
 	unsigned int	intx_capable : 1;
-	unsigned int	doorbell_capable : 1;
-	unsigned int	msi_doorbell_is_fixed : 1;
+	unsigned int	doorbell_caps;
 	struct	pci_epc_bar_desc bar[PCI_STD_NUM_BARS];
 	size_t	align;
 };

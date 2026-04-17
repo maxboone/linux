@@ -8,6 +8,8 @@
 
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
 #include <linux/slab.h>
 #include <linux/module.h>
 
@@ -549,6 +551,7 @@ struct pci_epf *pci_epf_create(const char *name)
 	/* VFs are numbered starting with 1. So set BIT(0) by default */
 	epf->vfunction_num_map = 1;
 	INIT_LIST_HEAD(&epf->pci_vepf);
+	INIT_LIST_HEAD(&epf->db_groups);
 
 	dev = &epf->dev;
 	device_initialize(dev);
@@ -610,35 +613,40 @@ int pci_epf_align_inbound_addr(struct pci_epf *epf, enum pci_barno bar,
 }
 EXPORT_SYMBOL_GPL(pci_epf_align_inbound_addr);
 
-/**
- * pci_epf_alloc_doorbells() - Allocate inbound doorbell IRQs for an EPF device
- * @epf: the EPF device requesting doorbell allocation
- * @num_db: number of doorbells to allocate
- *
- * Allocates @num_db local IRQs that the RC can trigger by writing to a mapped
- * BAR offset.  The function enforces the architectural separation of concerns:
- *
- *   - The EPF core owns and manages the pci_epf_doorbell array (epf->db).
- *   - The EPC driver is only handed primitive C arrays (msi_msg, virq) and
- *     must never receive or touch a pci_epf or pci_epf_doorbell pointer.
- *
- * On success, epf->db[i] is fully populated for every i in [0, num_db):
- *   - .msg   — MSI message (physical address + data) the SoC IRQ controller
- *              listens on; used when programming Fixed Mode hardware mapping
- *   - .virq  — Linux IRQ number to pass to request_irq()
- *   - .offset — BAR-relative byte offset the RC writes to trigger doorbell i;
- *               computed as (addr_i - min(addr)) so one entry is always 0
- *   - .data  — 32-bit value the RC must write at .offset
- *
- * EPF drivers should query epc_features.doorbell_capable before calling this
- * function and handle -EOPNOTSUPP gracefully when the bound EPC does not
- * expose a suitable interrupt source.
- *
- * Return: 0 on success, -EOPNOTSUPP if the EPC does not implement doorbell
- * allocation, or another negative errno on failure.
+/*
+ * Doorbell mode, tracked internally per EPF device.  Not exposed to EPF
+ * function drivers — they interact exclusively through pci_epf_map_doorbells(),
+ * pci_epf_request_doorbell(), and the public fields of pci_epf_doorbell
+ * (offset, data).
  */
-int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db)
+enum pci_epf_db_mode {
+	PCI_EPF_DB_MODE_POLL,
+	PCI_EPF_DB_MODE_VARIABLE,
+	PCI_EPF_DB_MODE_FIXED,
+};
+
+/*
+ * Per-doorbell context for the threaded IRQ wrapper.  Allocated as a contiguous
+ * array alongside the db[] array and freed in pci_epf_unmap_doorbells().
+ */
+struct pci_epf_db_irq_ctx {
+	struct pci_epf_db_group *grp;
+	int index;
+};
+
+/* ---- internal helpers ---- */
+
+/**
+ * pci_epf_alloc_hw_doorbells() - Allocate MSI-backed doorbells from the EPC
+ *
+ * Internal helper.  Calls the EPC's alloc_doorbells op with temporary primitive
+ * arrays and folds the results into grp->db[].  Computes Variable Mode offsets
+ * (addr_i - min_addr) and data values from the MSI messages.
+ */
+static int pci_epf_alloc_hw_doorbells(struct pci_epf_db_group *grp,
+				      u16 num_db)
 {
+	struct pci_epf *epf = grp->epf;
 	struct pci_epf_doorbell *db;
 	struct msi_msg *tmp_msgs;
 	int *tmp_virqs;
@@ -648,17 +656,10 @@ int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db)
 	if (!epf->epc->ops->alloc_doorbells)
 		return -EOPNOTSUPP;
 
-	/* EPF core owns this array; the EPC never sees it. */
 	db = kcalloc(num_db, sizeof(*db), GFP_KERNEL);
 	if (!db)
 		return -ENOMEM;
 
-	/*
-	 * Temporary primitive arrays passed down to the EPC.  The EPC fills
-	 * them with the MSI message data and Linux IRQ numbers for each
-	 * doorbell; the EPF core then copies the results into the db[] array
-	 * above and frees these temporaries.
-	 */
 	tmp_msgs = kcalloc(num_db, sizeof(*tmp_msgs), GFP_KERNEL);
 	if (!tmp_msgs) {
 		ret = -ENOMEM;
@@ -671,28 +672,20 @@ int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db)
 		goto err_free_msgs;
 	}
 
-	/* Hand off to the EPC; it sees only primitive types. */
 	ret = epf->epc->ops->alloc_doorbells(epf->epc, epf->func_no,
-					     epf->vfunc_no, num_db,
-					     tmp_msgs, tmp_virqs);
+					      epf->vfunc_no, num_db,
+					      tmp_msgs, tmp_virqs);
 	if (ret)
 		goto err_free_virqs;
 
-	/* Fold the EPC's responses back into the EPF-owned struct array. */
 	for (i = 0; i < num_db; i++) {
 		db[i].msg  = tmp_msgs[i];
 		db[i].virq = tmp_virqs[i];
 	}
 
 	/*
-	 * Compute the BAR-relative offset and data for each doorbell
-	 * immediately — these are fully determined by the MSI messages the EPC
-	 * just returned, so there is no reason to defer this to a separate
-	 * "get layout" call.
-	 *
-	 * offset[i] = addr_i - min(addr): the entry at the lowest physical MSI
-	 * address lands at offset 0; all others are relative to it.  The data
-	 * value is taken directly from the MSI message.
+	 * Compute Variable Mode offsets: offset[i] = addr_i - min(addr).
+	 * The entry at the lowest physical MSI address lands at offset 0.
 	 */
 	min_addr = ((u64)db[0].msg.address_hi << 32) | db[0].msg.address_lo;
 	for (i = 1; i < num_db; i++) {
@@ -706,8 +699,8 @@ int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db)
 		db[i].data   = db[i].msg.data;
 	}
 
-	epf->db     = db;
-	epf->num_db = num_db;
+	grp->db     = db;
+	grp->num_db = num_db;
 
 err_free_virqs:
 	kfree(tmp_virqs);
@@ -718,123 +711,590 @@ err_free_db:
 		kfree(db);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(pci_epf_alloc_doorbells);
 
 /**
- * pci_epf_free_doorbells() - Release doorbells allocated for an EPF device
- * @epf: the EPF device whose doorbells should be freed
+ * pci_epf_alloc_poll_doorbells() - Allocate software poll-mode doorbells
  *
- * Releases the local IRQs previously allocated via pci_epf_alloc_doorbells()
- * and frees the EPF-owned doorbell descriptor array.  Safe to call when no
- * doorbells have been allocated (epf->db == NULL is a no-op).
- *
- * The caller is responsible for releasing any IRQ handlers (free_irq()) on
- * the doorbell virqs before invoking this function.
+ * Internal helper.  Creates doorbell descriptors with no hardware backing.
+ * Offsets are set to base + i * stride; data values are i + 1 (non-zero
+ * sentinel convention).
  */
-void pci_epf_free_doorbells(struct pci_epf *epf)
+static int pci_epf_alloc_poll_doorbells(struct pci_epf_db_group *grp,
+					u16 num_db, u64 base, u32 stride)
 {
-	if (!epf->db)
-		return;
+	struct pci_epf_doorbell *db;
+	int i;
+
+	db = kcalloc(num_db, sizeof(*db), GFP_KERNEL);
+	if (!db)
+		return -ENOMEM;
+
+	for (i = 0; i < num_db; i++) {
+		db[i].offset = base + (u64)i * stride;
+		db[i].data   = i + 1;
+		/* virq = 0, msg = zeroed, cb/poll_addr = NULL from kcalloc */
+	}
+
+	grp->db     = db;
+	grp->num_db = num_db;
+	return 0;
+}
+
+static void pci_epf_free_hw_doorbells(struct pci_epf_db_group *grp)
+{
+	struct pci_epf *epf = grp->epf;
 
 	if (epf->epc->ops->free_doorbells)
 		epf->epc->ops->free_doorbells(epf->epc, epf->func_no,
 					      epf->vfunc_no);
-
-	kfree(epf->db);
-	epf->db = NULL;
-	epf->num_db = 0;
 }
-EXPORT_SYMBOL_GPL(pci_epf_free_doorbells);
+
+/* ---- poll worker ---- */
+
+#define PCI_EPF_DB_POLL_INTERVAL_MS	5
+#define PCI_EPF_DB_POLL_IDLE_MS		5
+
+static bool pci_epf_db_poll_once(struct pci_epf_db_group *grp)
+{
+	struct pci_epf_doorbell *db;
+	bool any_changed = false;
+	u64 val;
+	int i;
+
+	for (i = 0; i < grp->num_db; i++) {
+		db = &grp->db[i];
+		if (!db->cb || !db->poll_addr)
+			continue;
+
+		if (grp->stride <= sizeof(u32))
+			val = readl(db->poll_addr);
+		else
+			val = readq(db->poll_addr);
+
+		if (val != db->poll_last_val) {
+			db->poll_last_val = val;
+			db->cb(grp->epf, i, db->cb_data);
+			any_changed = true;
+		}
+	}
+
+	return any_changed;
+}
+
+static void pci_epf_db_poll_work_fn(struct work_struct *work)
+{
+	struct pci_epf_db_group *grp = container_of(work,
+						    struct pci_epf_db_group,
+						    poll_work.work);
+	unsigned long limit, last;
+
+	if (!(grp->flags & PCI_EPF_DB_POLL_FAST)) {
+		/* Relaxed mode: single pass, reschedule */
+		pci_epf_db_poll_once(grp);
+		if (grp->poll_active)
+			schedule_delayed_work(&grp->poll_work,
+					      msecs_to_jiffies(PCI_EPF_DB_POLL_INTERVAL_MS));
+		return;
+	}
+
+	/* Fast mode: busy-loop while active, back off when idle */
+	limit = jiffies;
+	last = jiffies;
+
+	while (grp->poll_active) {
+		if (pci_epf_db_poll_once(grp)) {
+			last = jiffies;
+			continue;
+		}
+
+		/*
+		 * Avoid RCU stalls by yielding after running continuously
+		 * for too long.
+		 */
+		if (time_is_before_jiffies(limit + secs_to_jiffies(1))) {
+			cond_resched();
+			limit = jiffies;
+			continue;
+		}
+
+		/* Back off to delayed_work after idle threshold */
+		if (time_is_before_jiffies(last +
+					   msecs_to_jiffies(PCI_EPF_DB_POLL_IDLE_MS)))
+			break;
+
+		cpu_relax();
+	}
+
+	if (grp->poll_active)
+		schedule_delayed_work(&grp->poll_work,
+				      msecs_to_jiffies(PCI_EPF_DB_POLL_INTERVAL_MS));
+}
+
+/* ---- threaded IRQ wrapper for MSI mode ---- */
+
+static irqreturn_t pci_epf_db_irq_thread(int irq, void *dev_id)
+{
+	struct pci_epf_db_irq_ctx *ctx = dev_id;
+	struct pci_epf_doorbell *db = &ctx->grp->db[ctx->index];
+
+	if (db->cb)
+		db->cb(ctx->grp->epf, ctx->index, db->cb_data);
+
+	return IRQ_HANDLED;
+}
+
+/* ---- mode selection ---- */
+
+static int pci_epf_select_db_mode(unsigned int caps, unsigned long flags,
+				  bool fixed_layout,
+				  enum pci_epf_db_mode *mode)
+{
+	/*
+	 * Variable layout (stride == 0): offsets come from MSI topology, so
+	 * hardware MSI is mandatory.  Poll mode cannot determine variable
+	 * offsets.
+	 */
+	if (!fixed_layout) {
+		if (flags & PCI_EPF_DB_FORCE_POLL)
+			return -EINVAL;
+		if (!(caps & PCI_EPC_DB_CAP_VARIABLE))
+			return -ENOTSUPP;
+		*mode = PCI_EPF_DB_MODE_VARIABLE;
+		return 0;
+	}
+
+	/* Fixed layout (stride > 0): prefer HW, fall back to poll */
+	if (!(flags & PCI_EPF_DB_FORCE_POLL) &&
+	    (caps & PCI_EPC_DB_CAP_FIXED)) {
+		*mode = PCI_EPF_DB_MODE_FIXED;
+		return 0;
+	}
+
+	if (flags & PCI_EPF_DB_FORCE_HW)
+		return -ENOTSUPP;
+
+	*mode = PCI_EPF_DB_MODE_POLL;
+	return 0;
+}
+
+/* ---- public API ---- */
 
 /**
- * pci_epf_map_doorbells() - Program Fixed Mode doorbell BAR mapping
- * @epf: the EPF device whose doorbells have been allocated
- * @barno: the BAR the RC writes to in order to trigger doorbells
- * @base: byte offset within @barno at which the first doorbell slot is placed
- * @stride: byte distance between consecutive doorbell slots
+ * pci_epf_map_doorbells() - Allocate doorbells and map them to a BAR
+ * @epf: the EPF device
+ * @num_db: number of doorbells to create
+ * @barno: BAR to assign for doorbell access by the RC
+ * @base: byte offset within @barno for the first doorbell slot
+ * @stride: byte distance between consecutive doorbell slots.  When non-zero,
+ *     a **fixed layout** is used: offsets are base + i * stride.  When zero,
+ *     a **variable layout** is used: offsets are determined by the MSI address
+ *     topology and @base is ignored.
+ * @flags: bitmask of PCI_EPF_DB_* flags controlling mechanism selection:
+ *     - 0: prefer hardware MSI, fall back to software poll
+ *     - PCI_EPF_DB_FORCE_HW: require hardware MSI, fail if unavailable
+ *     - PCI_EPF_DB_FORCE_POLL: force software poll, skip hardware
+ *     - PCI_EPF_DB_POLL_FAST: use adaptive busy-loop poll strategy
  *
- * Programs the EPC hardware (e.g. iATU inbound windows) to translate writes
- * by the RC to BAR @barno at offset (@base + i * @stride) into the MSI
- * transaction that triggers local doorbell i.
+ * If epf->bar[@barno] is already allocated (addr != NULL), the BAR is treated
+ * as pre-allocated and will not be reallocated or freed by the doorbell layer.
  *
- * This is the Fixed Mode path: because the RC programs its outbound ATU once
- * during initialization the doorbell slot addresses are completely predictable
- * regardless of the underlying MSI topology.  After a successful call
- * epf->db[i].offset is updated to @base + i * @stride so that EPF drivers can
- * advertise the canonical layout to the RC without further arithmetic.
- * epf->db[i].data is left unchanged (it remains the MSI data value from
- * allocation, which the hardware writes on behalf of the RC).
+ * Multiple doorbell groups may be mapped per EPF device.  Each group is
+ * independent and tracks its own BAR region, poll worker, and callbacks.
  *
- * The EPC must advertise Fixed Mode support via
- * pci_epc_features.msi_doorbell_is_fixed.  EPF drivers should check this flag
- * and fall back to the native Variable Mode offsets (already populated by
- * pci_epf_alloc_doorbells()) when it is false.
+ * After a successful return, grp->db[i].offset and grp->db[i].data are
+ * populated for all modes, and epf->bar[@barno] is configured.  Doorbell
+ * events are delivered via callbacks registered with pci_epf_request_doorbell().
  *
- * Must be called after pci_epf_alloc_doorbells().
- *
- * Return: 0 on success, -EOPNOTSUPP if the EPC does not support Fixed Mode,
- * or another negative errno on failure.
+ * Return: pointer to doorbell group on success, ERR_PTR on failure.
  */
-int pci_epf_map_doorbells(struct pci_epf *epf, enum pci_barno barno,
-			  u64 base, u32 stride)
+struct pci_epf_db_group *pci_epf_map_doorbells(struct pci_epf *epf, u16 num_db,
+				  enum pci_barno barno, u64 base, u32 stride,
+				  unsigned long flags)
 {
-	const struct pci_epc_features *features;
-	struct msi_msg *tmp_msgs;
-	u64 *tmp_offsets;
+	const struct pci_epc_features *epc_features;
+	struct pci_epf_db_group *grp;
+	enum pci_epf_db_mode mode;
+	bool bar_preallocated;
+	unsigned int caps;
+	void *bar_vaddr;
 	int ret, i;
 
-	if (!epf->db || !epf->num_db)
-		return -EINVAL;
+	if (!num_db)
+		return ERR_PTR(-EINVAL);
 
-	/* Fixed Mode requires explicit EPC support. */
-	features = pci_epc_get_features(epf->epc, epf->func_no, epf->vfunc_no);
-	if (!features || !features->msi_doorbell_is_fixed)
-		return -EOPNOTSUPP;
+	epc_features = pci_epc_get_features(epf->epc, epf->func_no,
+					    epf->vfunc_no);
+	caps = epc_features ? epc_features->doorbell_caps : 0;
+	caps |= PCI_EPC_DB_CAP_POLL; /* poll is always available */
 
-	if (!epf->epc->ops->map_doorbells)
-		return -EOPNOTSUPP;
-
-	/*
-	 * Build temporary primitive arrays: the desired fixed BAR offsets and
-	 * the MSI messages the EPC must translate those writes into.  The EPC
-	 * never sees struct pci_epf_doorbell.
-	 */
-	tmp_offsets = kcalloc(epf->num_db, sizeof(*tmp_offsets), GFP_KERNEL);
-	if (!tmp_offsets)
-		return -ENOMEM;
-
-	tmp_msgs = kcalloc(epf->num_db, sizeof(*tmp_msgs), GFP_KERNEL);
-	if (!tmp_msgs) {
-		ret = -ENOMEM;
-		goto err_free_offsets;
-	}
-
-	for (i = 0; i < epf->num_db; i++) {
-		tmp_offsets[i] = base + (u64)i * stride;
-		tmp_msgs[i]    = epf->db[i].msg;
-	}
-
-	ret = epf->epc->ops->map_doorbells(epf->epc, epf->func_no,
-					   epf->vfunc_no, barno,
-					   epf->num_db,
-					   tmp_offsets, tmp_msgs);
+	ret = pci_epf_select_db_mode(caps, flags, stride > 0, &mode);
 	if (ret)
-		goto err_free_msgs;
+		return ERR_PTR(ret);
+
+	grp = kzalloc(sizeof(*grp), GFP_KERNEL);
+	if (!grp)
+		return ERR_PTR(-ENOMEM);
+
+	grp->epf = epf;
+	grp->barno = barno;
+	grp->flags = flags;
+	grp->stride = stride;
+	INIT_LIST_HEAD(&grp->list);
+
+	bar_preallocated = epf->bar[barno].addr != NULL;
 
 	/*
-	 * Update the offsets to the fixed values so EPF drivers read the
-	 * canonical layout from epf->db[i].offset regardless of mode.
+	 * For MSI-backed modes, try hardware allocation first.  If it fails
+	 * (e.g. platform MSI not available at runtime), fall back to poll
+	 * unless the caller insists on hardware.
 	 */
-	for (i = 0; i < epf->num_db; i++)
-		epf->db[i].offset = (u32)tmp_offsets[i];
+	if (mode == PCI_EPF_DB_MODE_FIXED || mode == PCI_EPF_DB_MODE_VARIABLE) {
+		ret = pci_epf_alloc_hw_doorbells(grp, num_db);
+		if (ret) {
+			if (flags & PCI_EPF_DB_FORCE_HW)
+				goto err_free_grp;
+			if (mode == PCI_EPF_DB_MODE_VARIABLE)
+				goto err_free_grp; /* variable needs MSI */
+			dev_dbg(&epf->dev,
+				"HW doorbell alloc failed (%d), falling back to poll\n",
+				ret);
+			mode = PCI_EPF_DB_MODE_POLL;
+		}
+	}
 
-err_free_msgs:
-	kfree(tmp_msgs);
-err_free_offsets:
-	kfree(tmp_offsets);
-	return ret;
+	switch (mode) {
+	case PCI_EPF_DB_MODE_FIXED: {
+		struct msi_msg *tmp_msgs;
+		u64 *tmp_offsets;
+		size_t bar_size;
+
+		/*
+		 * Program iATU: translate writes at base + i * stride into the
+		 * MSI transactions for each doorbell.
+		 */
+		tmp_offsets = kcalloc(num_db, sizeof(*tmp_offsets), GFP_KERNEL);
+		if (!tmp_offsets) {
+			ret = -ENOMEM;
+			goto err_free_hw;
+		}
+
+		tmp_msgs = kcalloc(num_db, sizeof(*tmp_msgs), GFP_KERNEL);
+		if (!tmp_msgs) {
+			kfree(tmp_offsets);
+			ret = -ENOMEM;
+			goto err_free_hw;
+		}
+
+		for (i = 0; i < num_db; i++) {
+			tmp_offsets[i] = base + (u64)i * stride;
+			tmp_msgs[i]    = grp->db[i].msg;
+		}
+
+		ret = epf->epc->ops->map_doorbells(epf->epc, epf->func_no,
+						   epf->vfunc_no, barno,
+						   num_db, tmp_offsets,
+						   tmp_msgs);
+		kfree(tmp_msgs);
+		kfree(tmp_offsets);
+		if (ret)
+			goto err_free_hw;
+
+		if (!bar_preallocated) {
+			bar_size = base + (u64)num_db * stride;
+			bar_vaddr = pci_epf_alloc_space(epf, bar_size, barno,
+							epc_features,
+							PRIMARY_INTERFACE);
+			if (!bar_vaddr) {
+				ret = -ENOMEM;
+				goto err_free_hw;
+			}
+
+			ret = pci_epc_set_bar(epf->epc, epf->func_no,
+					      epf->vfunc_no, &epf->bar[barno]);
+			if (ret)
+				goto err_free_bar;
+		}
+
+		/* Update offsets to the fixed positions */
+		for (i = 0; i < num_db; i++)
+			grp->db[i].offset = base + (u64)i * stride;
+		break;
+	}
+
+	case PCI_EPF_DB_MODE_VARIABLE: {
+		u64 min_addr, max_addr, addr;
+		dma_addr_t bar_base;
+		size_t bar_off;
+		size_t bar_size;
+
+		/*
+		 * Compute the MSI address bounding window.  The BAR must be
+		 * assigned to this physical range so that RC writes hit the
+		 * MSI target addresses directly.
+		 */
+		min_addr = U64_MAX;
+		max_addr = 0;
+		for (i = 0; i < num_db; i++) {
+			addr = ((u64)grp->db[i].msg.address_hi << 32) |
+			       grp->db[i].msg.address_lo;
+			if (addr < min_addr)
+				min_addr = addr;
+			if (addr > max_addr)
+				max_addr = addr;
+		}
+		bar_size = max_addr - min_addr + sizeof(u32);
+
+		/*
+		 * Align the base address for iATU requirements.  The alignment
+		 * offset is added to each doorbell offset so they remain
+		 * BAR-relative.
+		 */
+		ret = pci_epf_align_inbound_addr(epf, barno, min_addr,
+						 &bar_base, &bar_off);
+		if (ret)
+			goto err_free_hw;
+
+		ret = pci_epf_assign_bar_space(epf, bar_size + bar_off, barno,
+					       epc_features, PRIMARY_INTERFACE,
+					       bar_base);
+		if (ret)
+			goto err_free_hw;
+
+		ret = pci_epc_set_bar(epf->epc, epf->func_no, epf->vfunc_no,
+				      &epf->bar[barno]);
+		if (ret)
+			goto err_free_hw;
+
+		/* Adjust offsets to include iATU alignment padding */
+		for (i = 0; i < num_db; i++)
+			grp->db[i].offset += bar_off;
+		break;
+	}
+
+	case PCI_EPF_DB_MODE_POLL: {
+		size_t bar_size;
+
+		ret = pci_epf_alloc_poll_doorbells(grp, num_db, base, stride);
+		if (ret)
+			goto err_free_grp;
+
+		if (!bar_preallocated) {
+			bar_size = base + (u64)num_db * stride;
+			bar_vaddr = pci_epf_alloc_space(epf, bar_size, barno,
+							epc_features,
+							PRIMARY_INTERFACE);
+			if (!bar_vaddr) {
+				ret = -ENOMEM;
+				goto err_free_db;
+			}
+			memset(bar_vaddr, 0, bar_size);
+
+			ret = pci_epc_set_bar(epf->epc, epf->func_no,
+					      epf->vfunc_no, &epf->bar[barno]);
+			if (ret)
+				goto err_free_bar;
+		}
+
+		/* Set up poll addresses into the BAR memory */
+		for (i = 0; i < num_db; i++)
+			grp->db[i].poll_addr = epf->bar[barno].addr +
+					       grp->db[i].offset;
+
+		INIT_DELAYED_WORK(&grp->poll_work, pci_epf_db_poll_work_fn);
+		break;
+	}
+	}
+
+	grp->bar_owned = !bar_preallocated;
+	list_add_tail(&grp->list, &epf->db_groups);
+	return grp;
+
+err_free_bar:
+	if (!bar_preallocated)
+		pci_epf_free_space(epf, epf->bar[barno].addr, barno,
+				   PRIMARY_INTERFACE);
+err_free_hw:
+	if (mode != PCI_EPF_DB_MODE_POLL)
+		pci_epf_free_hw_doorbells(grp);
+err_free_db:
+	kfree(grp->db);
+	grp->db = NULL;
+	grp->num_db = 0;
+err_free_grp:
+	kfree(grp);
+	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(pci_epf_map_doorbells);
+
+/**
+ * pci_epf_unmap_doorbells() - Tear down doorbells and release all resources
+ * @grp: the doorbell group to unmap (returned by pci_epf_map_doorbells())
+ *
+ * Reverse of pci_epf_map_doorbells().  Stops the poll worker (if active),
+ * frees any registered IRQ handlers, clears the doorbell BAR, frees BAR
+ * memory, releases MSI resources (if hardware-backed), and frees the doorbell
+ * descriptor array.
+ *
+ * Safe to call with NULL (no-op).
+ */
+void pci_epf_unmap_doorbells(struct pci_epf_db_group *grp)
+{
+	struct pci_epf *epf;
+	int i;
+
+	if (!grp)
+		return;
+
+	epf = grp->epf;
+
+	/* Stop poll worker first */
+	if (grp->poll_active) {
+		grp->poll_active = false;
+		cancel_delayed_work_sync(&grp->poll_work);
+	}
+
+	/* Free any registered callbacks/IRQs */
+	for (i = 0; i < grp->num_db; i++)
+		pci_epf_free_doorbell(grp, i);
+
+	/* Clear and free the BAR only if we allocated it */
+	if (grp->bar_owned) {
+		pci_epc_clear_bar(epf->epc, epf->func_no, epf->vfunc_no,
+				  &epf->bar[grp->barno]);
+		if (epf->bar[grp->barno].addr)
+			pci_epf_free_space(epf, epf->bar[grp->barno].addr,
+					   grp->barno, PRIMARY_INTERFACE);
+	}
+
+	/* Release MSI resources if hardware-backed */
+	if (grp->db && grp->db[0].virq)
+		pci_epf_free_hw_doorbells(grp);
+
+	list_del(&grp->list);
+	kfree(grp->db);
+	kfree(grp);
+}
+EXPORT_SYMBOL_GPL(pci_epf_unmap_doorbells);
+
+/**
+ * pci_epf_request_doorbell() - Register a callback for a doorbell event
+ * @grp: the doorbell group (returned by pci_epf_map_doorbells())
+ * @index: doorbell index (0-based) within this group
+ * @cb: callback function, invoked in process context
+ * @data: opaque data passed to @cb
+ *
+ * For MSI-backed doorbells, registers a threaded IRQ handler that invokes @cb
+ * when the RC triggers doorbell @index.  For poll-mode doorbells, stores the
+ * callback and starts the poll worker when the first callback is registered.
+ *
+ * Callbacks always execute in process context and may sleep.
+ *
+ * Return: 0 on success, negative errno on failure.
+ */
+int pci_epf_request_doorbell(struct pci_epf_db_group *grp, int index,
+			     pci_epf_doorbell_fn_t cb, void *data)
+{
+	struct pci_epf_doorbell *db;
+	struct pci_epf_db_irq_ctx *ctx;
+	int ret;
+
+	if (!grp->db || index < 0 || index >= grp->num_db)
+		return -EINVAL;
+
+	db = &grp->db[index];
+	db->cb = cb;
+	db->cb_data = data;
+
+	if (db->virq) {
+		/* MSI mode: register threaded IRQ */
+		ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+		if (!ctx)
+			return -ENOMEM;
+
+		ctx->grp = grp;
+		ctx->index = index;
+
+		ret = request_threaded_irq(db->virq, NULL,
+					   pci_epf_db_irq_thread,
+					   IRQF_ONESHOT,
+					   "pci-epf-doorbell", ctx);
+		if (ret) {
+			kfree(ctx);
+			db->cb = NULL;
+			db->cb_data = NULL;
+			return ret;
+		}
+		/*
+		 * Stash the ctx pointer so we can retrieve it in
+		 * pci_epf_free_doorbell().  Reuse poll_addr (NULL for MSI)
+		 * as the storage — it's a union-like usage.
+		 */
+		db->poll_addr = (void __iomem *)ctx;
+	} else if (db->poll_addr) {
+		/*
+		 * Poll mode: start the worker on first callback registration.
+		 */
+		if (!grp->poll_active) {
+			grp->poll_active = true;
+			schedule_delayed_work(&grp->poll_work,
+					      msecs_to_jiffies(PCI_EPF_DB_POLL_INTERVAL_MS));
+		}
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pci_epf_request_doorbell);
+
+/**
+ * pci_epf_free_doorbell() - Unregister a doorbell callback
+ * @grp: the doorbell group (returned by pci_epf_map_doorbells())
+ * @index: doorbell index (0-based) within this group
+ *
+ * Frees the IRQ handler (MSI mode) or clears the callback (poll mode).
+ * For poll mode, stops the poll worker when the last callback is unregistered.
+ */
+void pci_epf_free_doorbell(struct pci_epf_db_group *grp, int index)
+{
+	struct pci_epf_doorbell *db;
+	bool any_active;
+	int i;
+
+	if (!grp->db || index < 0 || index >= grp->num_db)
+		return;
+
+	db = &grp->db[index];
+	if (!db->cb)
+		return;
+
+	if (db->virq) {
+		/* MSI mode: the ctx was stashed in poll_addr */
+		struct pci_epf_db_irq_ctx *ctx =
+			(struct pci_epf_db_irq_ctx *)db->poll_addr;
+
+		free_irq(db->virq, ctx);
+		kfree(ctx);
+		db->poll_addr = NULL;
+	}
+
+	db->cb = NULL;
+	db->cb_data = NULL;
+
+	/* Poll mode: stop worker if no callbacks remain */
+	if (grp->poll_active && !db->virq) {
+		any_active = false;
+		for (i = 0; i < grp->num_db; i++) {
+			if (grp->db[i].cb) {
+				any_active = true;
+				break;
+			}
+		}
+		if (!any_active) {
+			grp->poll_active = false;
+			cancel_delayed_work_sync(&grp->poll_work);
+		}
+	}
+}
+EXPORT_SYMBOL_GPL(pci_epf_free_doorbell);
 
 static void pci_epf_dev_release(struct device *dev)
 {

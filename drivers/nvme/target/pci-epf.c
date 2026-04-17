@@ -47,8 +47,6 @@ static DEFINE_MUTEX(nvmet_pci_epf_ports_mutex);
  * BAR CC register and SQ polling intervals.
  */
 #define NVMET_PCI_EPF_CC_POLL_INTERVAL	msecs_to_jiffies(10)
-#define NVMET_PCI_EPF_SQ_POLL_INTERVAL	msecs_to_jiffies(5)
-#define NVMET_PCI_EPF_SQ_POLL_IDLE	msecs_to_jiffies(5000)
 
 /*
  * SQ arbitration burst default: fetch at most 8 commands at a time from an SQ.
@@ -182,7 +180,6 @@ struct nvmet_pci_epf_ctrl {
 	unsigned int			mdts;
 
 	struct delayed_work		poll_cc;
-	struct delayed_work		poll_sqs;
 
 	struct mutex			irq_lock;
 	struct nvmet_pci_epf_irq_vector	*irq_vectors;
@@ -221,6 +218,7 @@ struct nvmet_pci_epf {
 	__le16				portid;
 	char				subsysnqn[NVMF_NQN_SIZE];
 	unsigned int			mdts_kb;
+	struct pci_epf_db_group		*db_grp;
 };
 
 static inline u32 nvmet_pci_epf_bar_read32(struct nvmet_pci_epf_ctrl *ctrl,
@@ -1263,6 +1261,11 @@ static u8 nvmet_pci_epf_get_mdts(const struct nvmet_ctrl *tctrl)
 	return ilog2(ctrl->mdts) - page_shift;
 }
 
+static void nvmet_pci_epf_sq_doorbell_cb(struct pci_epf *epf, int db_index,
+					 void *data);
+static void nvmet_pci_epf_cq_doorbell_cb(struct pci_epf *epf, int db_index,
+					 void *data);
+
 static u16 nvmet_pci_epf_create_cq(struct nvmet_ctrl *tctrl,
 		u16 cqid, u16 flags, u16 qsize, u64 pci_addr, u16 vector)
 {
@@ -1324,6 +1327,9 @@ static u16 nvmet_pci_epf_create_cq(struct nvmet_ctrl *tctrl,
 
 	set_bit(NVMET_PCI_EPF_Q_LIVE, &cq->flags);
 
+	pci_epf_request_doorbell(ctrl->nvme_epf->db_grp, cqid * 2 + 1,
+				 nvmet_pci_epf_cq_doorbell_cb, cq);
+
 	if (test_bit(NVMET_PCI_EPF_Q_IRQ_ENABLED, &cq->flags))
 		dev_dbg(ctrl->dev,
 			"CQ[%u]: %u entries of %zu B, IRQ vector %u\n",
@@ -1352,6 +1358,8 @@ static u16 nvmet_pci_epf_delete_cq(struct nvmet_ctrl *tctrl, u16 cqid)
 
 	if (!test_and_clear_bit(NVMET_PCI_EPF_Q_LIVE, &cq->flags))
 		return NVME_SC_QID_INVALID | NVME_STATUS_DNR;
+
+	pci_epf_free_doorbell(ctrl->nvme_epf->db_grp, cqid * 2 + 1);
 
 	cancel_delayed_work_sync(&cq->work);
 	nvmet_pci_epf_drain_queue(cq);
@@ -1406,6 +1414,9 @@ static u16 nvmet_pci_epf_create_sq(struct nvmet_ctrl *tctrl,
 
 	set_bit(NVMET_PCI_EPF_Q_LIVE, &sq->flags);
 
+	pci_epf_request_doorbell(ctrl->nvme_epf->db_grp, sqid * 2,
+				 nvmet_pci_epf_sq_doorbell_cb, sq);
+
 	dev_dbg(ctrl->dev, "SQ[%u]: %u entries of %zu B\n",
 		sqid, qsize, sq->qes);
 
@@ -1423,6 +1434,8 @@ static u16 nvmet_pci_epf_delete_sq(struct nvmet_ctrl *tctrl, u16 sqid)
 
 	if (!test_and_clear_bit(NVMET_PCI_EPF_Q_LIVE, &sq->flags))
 		return NVME_SC_QID_INVALID | NVME_STATUS_DNR;
+
+	pci_epf_free_doorbell(ctrl->nvme_epf->db_grp, sqid * 2);
 
 	destroy_workqueue(sq->iod_wq);
 	sq->iod_wq = NULL;
@@ -1701,54 +1714,23 @@ static int nvmet_pci_epf_process_sq(struct nvmet_pci_epf_ctrl *ctrl,
 	return n;
 }
 
-static void nvmet_pci_epf_poll_sqs_work(struct work_struct *work)
+static void nvmet_pci_epf_sq_doorbell_cb(struct pci_epf *epf, int db_index,
+					 void *data)
 {
-	struct nvmet_pci_epf_ctrl *ctrl =
-		container_of(work, struct nvmet_pci_epf_ctrl, poll_sqs.work);
-	struct nvmet_pci_epf_queue *sq;
-	unsigned long limit = jiffies;
-	unsigned long last = 0;
-	int i, nr_sqs;
+	struct nvmet_pci_epf_queue *sq = data;
+	struct nvmet_pci_epf_ctrl *ctrl = sq->ctrl;
 
-	while (ctrl->link_up && ctrl->enabled) {
-		nr_sqs = 0;
-		/* Do round-robin arbitration. */
-		for (i = 0; i < ctrl->nr_queues; i++) {
-			sq = &ctrl->sq[i];
-			if (!test_bit(NVMET_PCI_EPF_Q_LIVE, &sq->flags))
-				continue;
-			if (nvmet_pci_epf_process_sq(ctrl, sq))
-				nr_sqs++;
-		}
+	if (ctrl->link_up && ctrl->enabled)
+		nvmet_pci_epf_process_sq(ctrl, sq);
+}
 
-		/*
-		 * If we have been running for a while, reschedule to let other
-		 * tasks run and to avoid RCU stalls.
-		 */
-		if (time_is_before_jiffies(limit + secs_to_jiffies(1))) {
-			cond_resched();
-			limit = jiffies;
-			continue;
-		}
+static void nvmet_pci_epf_cq_doorbell_cb(struct pci_epf *epf, int db_index,
+					 void *data)
+{
+	struct nvmet_pci_epf_queue *cq = data;
 
-		if (nr_sqs) {
-			last = jiffies;
-			continue;
-		}
-
-		/*
-		 * If we have not received any command on any queue for more
-		 * than NVMET_PCI_EPF_SQ_POLL_IDLE, assume we are idle and
-		 * reschedule. This avoids "burning" a CPU when the controller
-		 * is idle for a long time.
-		 */
-		if (time_is_before_jiffies(last + NVMET_PCI_EPF_SQ_POLL_IDLE))
-			break;
-
-		cpu_relax();
-	}
-
-	schedule_delayed_work(&ctrl->poll_sqs, NVMET_PCI_EPF_SQ_POLL_INTERVAL);
+	if (test_bit(NVMET_PCI_EPF_Q_LIVE, &cq->flags))
+		schedule_delayed_work(&cq->work, 0);
 }
 
 static void nvmet_pci_epf_cq_work(struct work_struct *work)
@@ -1902,9 +1884,6 @@ static int nvmet_pci_epf_enable_ctrl(struct nvmet_pci_epf_ctrl *ctrl)
 	ctrl->enabled = true;
 	ctrl->csts = NVME_CSTS_RDY;
 
-	/* Start polling the controller SQs. */
-	schedule_delayed_work(&ctrl->poll_sqs, 0);
-
 	return 0;
 
 err:
@@ -1924,7 +1903,6 @@ static void nvmet_pci_epf_disable_ctrl(struct nvmet_pci_epf_ctrl *ctrl,
 		 shutdown ? "Shutting down" : "Disabling");
 
 	ctrl->enabled = false;
-	cancel_delayed_work_sync(&ctrl->poll_sqs);
 
 	/* Delete all I/O queues first. */
 	for (qid = 1; qid < ctrl->nr_queues; qid++)
@@ -2032,7 +2010,6 @@ static int nvmet_pci_epf_create_ctrl(struct nvmet_pci_epf *nvme_epf,
 	ctrl->nvme_epf = nvme_epf;
 	ctrl->mdts = nvme_epf->mdts_kb * SZ_1K;
 	INIT_DELAYED_WORK(&ctrl->poll_cc, nvmet_pci_epf_poll_cc_work);
-	INIT_DELAYED_WORK(&ctrl->poll_sqs, nvmet_pci_epf_poll_sqs_work);
 
 	ret = mempool_init_kmalloc_pool(&ctrl->iod_pool,
 					max_nr_queues * NVMET_MAX_QUEUE_SIZE,
@@ -2344,19 +2321,34 @@ static int nvmet_pci_epf_epc_init(struct pci_epf *epf)
 		goto out_destroy_ctrl;
 	}
 
+	/* Map doorbells for SQ and CQ notification. */
+	nvme_epf->db_grp = pci_epf_map_doorbells(epf, NVMET_NR_QUEUES * 2,
+						  BAR_0, NVME_REG_DBS,
+						  sizeof(u32),
+						  PCI_EPF_DB_POLL_FAST);
+	if (IS_ERR(nvme_epf->db_grp)) {
+		ret = PTR_ERR(nvme_epf->db_grp);
+		nvme_epf->db_grp = NULL;
+		dev_err(&epf->dev, "Failed to map doorbells (err=%d)\n", ret);
+		goto out_clear_bar;
+	}
+
 	/*
 	 * Enable interrupts and start polling the controller BAR if we do not
 	 * have a link up notifier.
 	 */
 	ret = nvmet_pci_epf_init_irq(nvme_epf);
 	if (ret)
-		goto out_clear_bar;
+		goto out_unmap_db;
 
 	if (!epc_features->linkup_notifier)
 		nvmet_pci_epf_start_ctrl(&nvme_epf->ctrl);
 
 	return 0;
 
+out_unmap_db:
+	pci_epf_unmap_doorbells(nvme_epf->db_grp);
+	nvme_epf->db_grp = NULL;
 out_clear_bar:
 	nvmet_pci_epf_clear_bar(nvme_epf);
 out_destroy_ctrl:
@@ -2371,6 +2363,8 @@ static void nvmet_pci_epf_epc_deinit(struct pci_epf *epf)
 
 	nvmet_pci_epf_destroy_ctrl(ctrl);
 
+	pci_epf_unmap_doorbells(nvme_epf->db_grp);
+	nvme_epf->db_grp = NULL;
 	nvmet_pci_epf_deinit_dma(nvme_epf);
 	nvmet_pci_epf_clear_bar(nvme_epf);
 }

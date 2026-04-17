@@ -14,6 +14,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/msi.h>
 #include <linux/pci.h>
+#include <linux/workqueue.h>
 
 struct pci_epf;
 struct pci_epc_features;
@@ -153,21 +154,81 @@ struct pci_epf_bar {
 };
 
 /**
+ * Doorbell mapping flags for pci_epf_map_doorbells()
+ *
+ * @PCI_EPF_DB_FORCE_HW: Require hardware MSI doorbells; fail with -ENOTSUPP
+ *     if the EPC does not support them.
+ * @PCI_EPF_DB_FORCE_POLL: Force software polling even when HW MSI is available.
+ * @PCI_EPF_DB_POLL_FAST: Use busy-loop polling with cpu_relax() when active,
+ *     backing off to delayed_work after an idle threshold.  Without this flag
+ *     the poll worker uses a relaxed fixed-interval delayed_work (~5 ms).
+ *     Ignored when hardware MSI mode is selected.
+ */
+#define PCI_EPF_DB_FORCE_HW	BIT(0)
+#define PCI_EPF_DB_FORCE_POLL	BIT(1)
+#define PCI_EPF_DB_POLL_FAST	BIT(2)
+
+/**
+ * typedef pci_epf_doorbell_fn_t - doorbell callback type
+ * @epf: the EPF device whose doorbell was triggered
+ * @db_index: index of the doorbell that was triggered (0-based)
+ * @data: private data passed to pci_epf_request_doorbell()
+ *
+ * Callback registered via pci_epf_request_doorbell().  Always invoked in
+ * process context (threaded IRQ for MSI mode, workqueue for poll mode),
+ * so the callback may sleep.
+ */
+typedef void (*pci_epf_doorbell_fn_t)(struct pci_epf *epf, int db_index,
+				      void *data);
+
+/**
  * struct pci_epf_doorbell - represents a single doorbell
- * @msg: MSI message containing the physical address and data the SoC IRQ
- *       controller listens on
- * @virq: Linux IRQ number for this doorbell
  * @offset: BAR-relative byte offset the RC must write to in order to trigger
- *          this doorbell; populated by pci_epf_alloc_doorbells() and may be
- *          overridden by pci_epf_map_doorbells() for Fixed Mode controllers
+ *          this doorbell; populated by pci_epf_map_doorbells()
  * @data: the 32-bit value the RC must write at @offset to trigger the doorbell;
- *        populated by pci_epf_alloc_doorbells()
+ *        populated by pci_epf_map_doorbells()
+ *
+ * The remaining fields are internal to the EPF core and must not be accessed
+ * by EPF function drivers.
  */
 struct pci_epf_doorbell {
-	struct msi_msg msg;
-	int virq;
+	/* Public — EPF drivers may read these after pci_epf_map_doorbells() */
 	u32 offset;
 	u32 data;
+
+	/* Internal — managed by EPF core */
+	struct msi_msg msg;
+	int virq;
+	pci_epf_doorbell_fn_t cb;
+	void *cb_data;
+	void __iomem *poll_addr;
+	u64 poll_last_val;
+};
+
+/**
+ * struct pci_epf_db_group - represents a group of doorbells mapped to a BAR
+ * @epf: back-pointer to the owning EPF device
+ * @db: array of doorbell descriptors
+ * @num_db: number of doorbells in this group
+ * @barno: BAR assigned for this doorbell group
+ * @bar_owned: true when pci_epf_map_doorbells() allocated the BAR memory
+ * @flags: flags passed to pci_epf_map_doorbells()
+ * @stride: byte distance between consecutive doorbell slots (0 for variable)
+ * @poll_work: delayed work for poll-mode doorbell polling
+ * @poll_active: true when the poll worker is running
+ * @list: linkage into pci_epf.db_groups
+ */
+struct pci_epf_db_group {
+	struct pci_epf		*epf;
+	struct pci_epf_doorbell	*db;
+	u16			num_db;
+	enum pci_barno		barno;
+	bool			bar_owned;
+	unsigned long		flags;
+	u32			stride;
+	struct delayed_work	poll_work;
+	bool			poll_active;
+	struct list_head	list;
 };
 
 /**
@@ -197,8 +258,7 @@ struct pci_epf_doorbell {
  * @vfunction_num_map: bitmap to manage virtual function number
  * @pci_vepf: list of virtual endpoint functions associated with this function
  * @event_ops: callbacks for capturing the EPC events
- * @db: array of doorbell descriptors, allocated and owned by the EPF core
- * @num_db: number of doorbells
+ * @db_groups: list of doorbell groups (struct pci_epf_db_group)
  */
 struct pci_epf {
 	struct device		dev;
@@ -229,8 +289,7 @@ struct pci_epf {
 	unsigned long		vfunction_num_map;
 	struct list_head	pci_vepf;
 	const struct pci_epc_event_ops *event_ops;
-	struct pci_epf_doorbell	*db;
-	u16 num_db;
+	struct list_head	db_groups;
 };
 
 /**
@@ -285,8 +344,11 @@ int pci_epf_bind(struct pci_epf *epf);
 void pci_epf_unbind(struct pci_epf *epf);
 int pci_epf_add_vepf(struct pci_epf *epf_pf, struct pci_epf *epf_vf);
 void pci_epf_remove_vepf(struct pci_epf *epf_pf, struct pci_epf *epf_vf);
-int pci_epf_alloc_doorbells(struct pci_epf *epf, u16 num_db);
-void pci_epf_free_doorbells(struct pci_epf *epf);
-int pci_epf_map_doorbells(struct pci_epf *epf, enum pci_barno barno,
-			  u64 base, u32 stride);
+struct pci_epf_db_group *pci_epf_map_doorbells(struct pci_epf *epf, u16 num_db,
+			  enum pci_barno barno, u64 base, u32 stride,
+			  unsigned long flags);
+void pci_epf_unmap_doorbells(struct pci_epf_db_group *grp);
+int pci_epf_request_doorbell(struct pci_epf_db_group *grp, int index,
+			     pci_epf_doorbell_fn_t cb, void *data);
+void pci_epf_free_doorbell(struct pci_epf_db_group *grp, int index);
 #endif /* __LINUX_PCI_EPF_H */
