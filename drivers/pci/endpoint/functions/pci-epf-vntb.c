@@ -42,7 +42,6 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 
-#include <linux/pci-ep-msi.h>
 #include <linux/pci-epc.h>
 #include <linux/pci-epf.h>
 #include <linux/ntb.h>
@@ -134,19 +133,17 @@ struct epf_ntb {
 	u16 vntb_vid;
 
 	bool linkup;
-	bool msi_doorbell;
 	u32 spad_size;
 
 	enum pci_barno epf_ntb_bar[VNTB_BAR_NUM];
 
 	struct epf_ntb_ctrl *reg;
 
-	u32 *epf_db;
-
 	phys_addr_t vpci_mw_phy[MAX_MW];
 	void __iomem *vpci_mw_addr[MAX_MW];
 
 	struct delayed_work cmd_handler;
+	struct pci_epf_db_group *db_grp;
 };
 
 #define to_epf_ntb(epf_group) container_of((epf_group), struct epf_ntb, group)
@@ -257,17 +254,8 @@ static void epf_ntb_cmd_handler(struct work_struct *work)
 	struct epf_ntb *ntb;
 	struct device *dev;
 	int ret;
-	int i;
 
 	ntb = container_of(work, struct epf_ntb, cmd_handler.work);
-
-	for (i = 1; i < ntb->db_count && !ntb->msi_doorbell; i++) {
-		if (ntb->epf_db[i]) {
-			atomic64_or(1 << (i - 1), &ntb->db);
-			ntb_db_event(&ntb->ntb, i);
-			ntb->epf_db[i] = 0;
-		}
-	}
 
 	ctrl = ntb->reg;
 	command = ctrl->command;
@@ -322,21 +310,17 @@ static void epf_ntb_cmd_handler(struct work_struct *work)
 
 reset_handler:
 	queue_delayed_work(kpcintb_workqueue, &ntb->cmd_handler,
-			   ntb->msi_doorbell ? msecs_to_jiffies(500) : msecs_to_jiffies(5));
+			   msecs_to_jiffies(500));
 }
 
-static irqreturn_t epf_ntb_doorbell_handler(int irq, void *data)
+static void epf_ntb_doorbell_cb(struct pci_epf *epf, int index, void *data)
 {
 	struct epf_ntb *ntb = data;
-	int i;
 
-	for (i = 1; i < ntb->db_count; i++)
-		if (irq == ntb->epf->db_msg[i].virq) {
-			atomic64_or(1 << (i - 1), &ntb->db);
-			ntb_db_event(&ntb->ntb, i);
-		}
-
-	return IRQ_HANDLED;
+	if (index >= 1 && index < ntb->db_count) {
+		atomic64_or(1 << (index - 1), &ntb->db);
+		ntb_db_event(&ntb->ntb, index);
+	}
 }
 
 /**
@@ -462,6 +446,11 @@ static int epf_ntb_config_spad_bar_alloc(struct epf_ntb *ntb)
 
 	ctrl->db_entry_size = sizeof(u32);
 
+	/*
+	 * Default doorbell layout.  These values will be overwritten by
+	 * epf_ntb_db_bar_init() once doorbells are mapped and the actual
+	 * offsets/data from the doorbell group are known.
+	 */
 	for (i = 0; i < ntb->db_count; i++) {
 		ntb->reg->db_data[i] = 1 + i;
 		ntb->reg->db_offset[i] = 0;
@@ -517,168 +506,73 @@ static int epf_ntb_configure_interrupt(struct epf_ntb *ntb)
 	return 0;
 }
 
-static int epf_ntb_db_bar_init_msi_doorbell(struct epf_ntb *ntb,
-					    struct pci_epf_bar *db_bar,
-					    const struct pci_epc_features *epc_features,
-					    enum pci_barno barno)
-{
-	struct pci_epf *epf = ntb->epf;
-	dma_addr_t low, high;
-	struct msi_msg *msg;
-	size_t sz;
-	int ret;
-	int i;
-
-	ret = pci_epf_alloc_doorbell(epf,  ntb->db_count);
-	if (ret)
-		return ret;
-
-	for (i = 0; i < ntb->db_count; i++) {
-		ret = request_irq(epf->db_msg[i].virq, epf_ntb_doorbell_handler,
-				  0, "pci_epf_vntb_db", ntb);
-
-		if (ret) {
-			dev_err(&epf->dev,
-				"Failed to request doorbell IRQ: %d\n",
-				epf->db_msg[i].virq);
-			goto err_free_irq;
-		}
-	}
-
-	msg = &epf->db_msg[0].msg;
-
-	high = 0;
-	low = (u64)msg->address_hi << 32 | msg->address_lo;
-
-	for (i = 0; i < ntb->db_count; i++) {
-		struct msi_msg *msg = &epf->db_msg[i].msg;
-		dma_addr_t addr = (u64)msg->address_hi << 32 | msg->address_lo;
-
-		low = min(low, addr);
-		high = max(high, addr);
-	}
-
-	sz = high - low + sizeof(u32);
-
-	ret = pci_epf_assign_bar_space(epf, sz, barno, epc_features, 0, low);
-	if (ret) {
-		dev_err(&epf->dev, "Failed to assign Doorbell BAR space\n");
-		goto err_free_irq;
-	}
-
-	ret = pci_epc_set_bar(ntb->epf->epc, ntb->epf->func_no,
-			      ntb->epf->vfunc_no, db_bar);
-	if (ret) {
-		dev_err(&epf->dev, "Failed to set Doorbell BAR\n");
-		goto err_free_irq;
-	}
-
-	for (i = 0; i < ntb->db_count; i++) {
-		struct msi_msg *msg = &epf->db_msg[i].msg;
-		dma_addr_t addr;
-		size_t offset;
-
-		ret = pci_epf_align_inbound_addr(epf, db_bar->barno,
-				((u64)msg->address_hi << 32) | msg->address_lo,
-				&addr, &offset);
-
-		if (ret) {
-			ntb->msi_doorbell = false;
-			goto err_free_irq;
-		}
-
-		ntb->reg->db_data[i] = msg->data;
-		ntb->reg->db_offset[i] = offset;
-	}
-
-	ntb->reg->db_entry_size = 0;
-
-	ntb->msi_doorbell = true;
-
-	return 0;
-
-err_free_irq:
-	for (i--; i >= 0; i--)
-		free_irq(epf->db_msg[i].virq, ntb);
-
-	pci_epf_free_doorbell(ntb->epf);
-	return ret;
-}
-
 /**
  * epf_ntb_db_bar_init() - Configure Doorbell window BARs
  * @ntb: NTB device that facilitates communication between HOST and VHOST
+ *
+ * Uses the EPF core's unified doorbell API which auto-selects the best
+ * available mechanism (MSI hardware or software polling) based on the EPC's
+ * capabilities.
  *
  * Returns: Zero for success, or an error code in case of failure
  */
 static int epf_ntb_db_bar_init(struct epf_ntb *ntb)
 {
 	const struct pci_epc_features *epc_features;
-	struct device *dev = &ntb->epf->dev;
-	int ret;
-	struct pci_epf_bar *epf_bar;
-	void *mw_addr;
+	struct pci_epf *epf = ntb->epf;
+	struct device *dev = &epf->dev;
+	struct pci_epf_db_group *grp;
 	enum pci_barno barno;
-	size_t size = sizeof(u32) * ntb->db_count;
+	int ret, i;
 
-	epc_features = pci_epc_get_features(ntb->epf->epc,
-					    ntb->epf->func_no,
-					    ntb->epf->vfunc_no);
+	epc_features = pci_epc_get_features(epf->epc, epf->func_no,
+					    epf->vfunc_no);
 	barno = ntb->epf_ntb_bar[BAR_DB];
-	epf_bar = &ntb->epf->bar[barno];
 
-	ret = epf_ntb_db_bar_init_msi_doorbell(ntb, epf_bar, epc_features, barno);
-	if (ret) {
-		/* fall back to polling mode */
-		mw_addr = pci_epf_alloc_space(ntb->epf, size, barno, epc_features, 0);
-		if (!mw_addr) {
-			dev_err(dev, "Failed to allocate OB address\n");
-			return -ENOMEM;
-		}
+	grp = pci_epf_map_doorbells(epf, ntb->db_count, barno,
+				    0, sizeof(u32), 0);
+	if (IS_ERR(grp)) {
+		dev_err(dev, "Failed to map doorbells: %ld\n", PTR_ERR(grp));
+		return PTR_ERR(grp);
+	}
 
-		ntb->epf_db = mw_addr;
-
-		ret = pci_epc_set_bar(ntb->epf->epc, ntb->epf->func_no,
-				      ntb->epf->vfunc_no, epf_bar);
+	for (i = 0; i < ntb->db_count; i++) {
+		ret = pci_epf_request_doorbell(grp, i, epf_ntb_doorbell_cb, ntb);
 		if (ret) {
-			dev_err(dev, "Doorbell BAR set failed\n");
-			goto err_alloc_peer_mem;
+			dev_err(dev, "Failed to request doorbell %d: %d\n",
+				i, ret);
+			goto err_free_db;
 		}
 	}
-	return ret;
 
-err_alloc_peer_mem:
-	pci_epf_free_space(ntb->epf, mw_addr, barno, 0);
-	return -1;
+	ntb->db_grp = grp;
+
+	/* Publish the actual doorbell layout to the RC via shared config */
+	for (i = 0; i < ntb->db_count; i++) {
+		ntb->reg->db_data[i]   = grp->db[i].data;
+		ntb->reg->db_offset[i] = grp->db[i].offset;
+	}
+	ntb->reg->db_entry_size = sizeof(u32);
+
+	return 0;
+
+err_free_db:
+	for (i--; i >= 0; i--)
+		pci_epf_free_doorbell(grp, i);
+	pci_epf_unmap_doorbells(grp);
+	return ret;
 }
 
 static void epf_ntb_mw_bar_clear(struct epf_ntb *ntb, int num_mws);
 
 /**
- * epf_ntb_db_bar_clear() - Clear doorbell BAR and free memory
- *   allocated in peer's outbound address space
+ * epf_ntb_db_bar_clear() - Clear doorbell BAR and free all doorbell resources
  * @ntb: NTB device that facilitates communication between HOST and VHOST
  */
 static void epf_ntb_db_bar_clear(struct epf_ntb *ntb)
 {
-	enum pci_barno barno;
-
-	if (ntb->msi_doorbell) {
-		int i;
-
-		for (i = 0; i < ntb->db_count; i++)
-			free_irq(ntb->epf->db_msg[i].virq, ntb);
-	}
-
-	if (ntb->epf->db_msg)
-		pci_epf_free_doorbell(ntb->epf);
-
-	barno = ntb->epf_ntb_bar[BAR_DB];
-	pci_epf_free_space(ntb->epf, ntb->epf_db, barno, 0);
-	pci_epc_clear_bar(ntb->epf->epc,
-			  ntb->epf->func_no,
-			  ntb->epf->vfunc_no,
-			  &ntb->epf->bar[barno]);
+	pci_epf_unmap_doorbells(ntb->db_grp);
+	ntb->db_grp = NULL;
 }
 
 /**

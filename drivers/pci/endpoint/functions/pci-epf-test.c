@@ -18,7 +18,6 @@
 
 #include <linux/pci-epc.h>
 #include <linux/pci-epf.h>
-#include <linux/pci-ep-msi.h>
 #include <linux/pci_regs.h>
 
 #define IRQ_TYPE_INTX			0
@@ -85,8 +84,8 @@ struct pci_epf_test {
 	bool			dma_supported;
 	bool			dma_private;
 	const struct pci_epc_features *epc_features;
-	struct pci_epf_bar	db_bar;
 	size_t			bar_size[PCI_STD_NUM_BARS];
+	struct pci_epf_db_group	*db_grp;
 };
 
 struct pci_epf_test_reg {
@@ -696,7 +695,7 @@ static void pci_epf_test_raise_irq(struct pci_epf_test *epf_test,
 	}
 }
 
-static irqreturn_t pci_epf_test_doorbell_handler(int irq, void *data)
+static void pci_epf_test_doorbell_cb(struct pci_epf *epf, int index, void *data)
 {
 	struct pci_epf_test *epf_test = data;
 	enum pci_barno test_reg_bar = epf_test->test_reg_bar;
@@ -706,19 +705,17 @@ static irqreturn_t pci_epf_test_doorbell_handler(int irq, void *data)
 	status |= STATUS_DOORBELL_SUCCESS;
 	reg->status = cpu_to_le32(status);
 	pci_epf_test_raise_irq(epf_test, reg);
-
-	return IRQ_HANDLED;
 }
 
 static void pci_epf_test_doorbell_cleanup(struct pci_epf_test *epf_test)
 {
 	struct pci_epf_test_reg *reg = epf_test->reg[epf_test->test_reg_bar];
-	struct pci_epf *epf = epf_test->epf;
 
-	free_irq(epf->db_msg[0].virq, epf_test);
+	pci_epf_free_doorbell(epf_test->db_grp, 0);
 	reg->doorbell_bar = cpu_to_le32(NO_BAR);
 
-	pci_epf_free_doorbell(epf);
+	pci_epf_unmap_doorbells(epf_test->db_grp);
+	epf_test->db_grp = NULL;
 }
 
 static void pci_epf_test_enable_doorbell(struct pci_epf_test *epf_test,
@@ -726,57 +723,35 @@ static void pci_epf_test_enable_doorbell(struct pci_epf_test *epf_test,
 {
 	u32 status = le32_to_cpu(reg->status);
 	struct pci_epf *epf = epf_test->epf;
-	struct pci_epc *epc = epf->epc;
-	struct msi_msg *msg;
+	struct pci_epf_db_group *grp;
 	enum pci_barno bar;
-	size_t offset;
 	int ret;
 
-	ret = pci_epf_alloc_doorbell(epf, 1);
-	if (ret)
+	bar = pci_epc_get_next_free_bar(epf_test->epc_features,
+					epf_test->test_reg_bar + 1);
+	if (bar < BAR_0)
 		goto set_status_err;
 
-	msg = &epf->db_msg[0].msg;
-	bar = pci_epc_get_next_free_bar(epf_test->epc_features, epf_test->test_reg_bar + 1);
-	if (bar < BAR_0)
-		goto err_doorbell_cleanup;
+	grp = pci_epf_map_doorbells(epf, 1, bar, 0, sizeof(u32), 0);
+	if (IS_ERR(grp))
+		goto set_status_err;
 
-	ret = request_threaded_irq(epf->db_msg[0].virq, NULL,
-				   pci_epf_test_doorbell_handler, IRQF_ONESHOT,
-				   "pci-ep-test-doorbell", epf_test);
-	if (ret) {
-		dev_err(&epf->dev,
-			"Failed to request doorbell IRQ: %d\n",
-			epf->db_msg[0].virq);
-		goto err_doorbell_cleanup;
-	}
+	ret = pci_epf_request_doorbell(grp, 0, pci_epf_test_doorbell_cb,
+				       epf_test);
+	if (ret)
+		goto err_unmap;
 
-	reg->doorbell_data = cpu_to_le32(msg->data);
+	epf_test->db_grp = grp;
+	reg->doorbell_data = cpu_to_le32(grp->db[0].data);
+	reg->doorbell_offset = cpu_to_le32(grp->db[0].offset);
 	reg->doorbell_bar = cpu_to_le32(bar);
-
-	msg = &epf->db_msg[0].msg;
-	ret = pci_epf_align_inbound_addr(epf, bar, ((u64)msg->address_hi << 32) | msg->address_lo,
-					 &epf_test->db_bar.phys_addr, &offset);
-
-	if (ret)
-		goto err_doorbell_cleanup;
-
-	reg->doorbell_offset = cpu_to_le32(offset);
-
-	epf_test->db_bar.barno = bar;
-	epf_test->db_bar.size = epf->bar[bar].size;
-	epf_test->db_bar.flags = epf->bar[bar].flags;
-
-	ret = pci_epc_set_bar(epc, epf->func_no, epf->vfunc_no, &epf_test->db_bar);
-	if (ret)
-		goto err_doorbell_cleanup;
 
 	status |= STATUS_DOORBELL_ENABLE_SUCCESS;
 	reg->status = cpu_to_le32(status);
 	return;
 
-err_doorbell_cleanup:
-	pci_epf_test_doorbell_cleanup(epf_test);
+err_unmap:
+	pci_epf_unmap_doorbells(grp);
 set_status_err:
 	status |= STATUS_DOORBELL_ENABLE_FAIL;
 	reg->status = cpu_to_le32(status);
@@ -787,26 +762,11 @@ static void pci_epf_test_disable_doorbell(struct pci_epf_test *epf_test,
 {
 	enum pci_barno bar = le32_to_cpu(reg->doorbell_bar);
 	u32 status = le32_to_cpu(reg->status);
-	struct pci_epf *epf = epf_test->epf;
-	struct pci_epc *epc = epf->epc;
-	int ret;
 
 	if (bar < BAR_0)
 		goto set_status_err;
 
 	pci_epf_test_doorbell_cleanup(epf_test);
-
-	/*
-	 * The doorbell feature temporarily overrides the inbound translation
-	 * to point to the address stored in epf_test->db_bar.phys_addr, i.e.,
-	 * it calls set_bar() twice without ever calling clear_bar(), as
-	 * calling clear_bar() would clear the BAR's PCI address assigned by
-	 * the host. Thus, when disabling the doorbell, restore the inbound
-	 * translation to point to the memory allocated for the BAR.
-	 */
-	ret = pci_epc_set_bar(epc, epf->func_no, epf->vfunc_no, &epf->bar[bar]);
-	if (ret)
-		goto set_status_err;
 
 	status |= STATUS_DOORBELL_DISABLE_SUCCESS;
 	reg->status = cpu_to_le32(status);

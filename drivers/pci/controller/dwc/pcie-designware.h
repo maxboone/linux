@@ -496,6 +496,14 @@ struct dw_pcie_ep {
 	bool			msi_iatu_mapped;
 	u64			msi_msg_addr;
 	size_t			msi_map_size;
+
+	/*
+	 * Mutable copy of the platform features, populated during
+	 * dw_pcie_ep_init_registers().  The DWC layer augments the
+	 * platform-provided base set (via ops->get_features) with any
+	 * capabilities it can detect at runtime—currently doorbell support.
+	 */
+	struct pci_epc_features	epc_features;
 };
 
 struct dw_pcie_ops {
